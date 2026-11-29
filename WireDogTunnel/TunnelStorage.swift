@@ -8,14 +8,40 @@ import Foundation
 ///   - "lastConnectedGatewayId" ↔ ServerStorage.lastConnectedGatewayKey
 ///   - "vpn_session_id" ↔ VPNService.sessionIdKey
 ///   - "vpn_exit_ip" ↔ VPNService.exitIPKey ([sessionId: exitIp])
+///   - "vpn_access_ended" ↔ VPNService.accessEndedKey
+///   - "vpn_extension_unreleased" ↔ VPNService.extensionUnreleasedKey
 enum TunnelStorage {
     private static let lastConnectedServerKey = "lastConnectedServerId"
     private static let lastConnectedGatewayKey = "lastConnectedGatewayId"
     private static let sessionIdKey = "vpn_session_id"
     private static let exitIPKey = "vpn_exit_ip"
+    private static let accessEndedKey = "vpn_access_ended"
+    private static let unreleasedKey = "vpn_extension_unreleased"
+
+    /// Leaves a session the extension couldn't release for the app to retry. Without this the id
+    /// is lost once a new session replaces it, and its device slot is never freed.
+    static func addUnreleasedSession(_ sessionId: String) {
+        var ids = TunnelConfig.sharedDefaults.stringArray(forKey: unreleasedKey) ?? []
+        guard !ids.contains(sessionId) else { return }
+        ids.append(sessionId)
+        TunnelConfig.sharedDefaults.set(ids, forKey: unreleasedKey)
+    }
+
+    /// Set when the tunnel ends itself because the account lost access (TunnelAccessEndedReason).
+    /// The app reads it, removes the kill switch, and clears it.
+    static var accessEndedReason: String? {
+        get { TunnelConfig.sharedDefaults.string(forKey: accessEndedKey) }
+        set {
+            if let newValue {
+                TunnelConfig.sharedDefaults.set(newValue, forKey: accessEndedKey)
+            } else {
+                TunnelConfig.sharedDefaults.removeObject(forKey: accessEndedKey)
+            }
+        }
+    }
 
     /// Records the exit IP the backend assigned to a session this extension started, so the app
-    /// can show it without an ipify lookup.
+    /// can show it without looking it up.
     static func setExitIP(_ exitIP: String?, forSession sessionId: String) {
         if let exitIP, !exitIP.isEmpty {
             TunnelConfig.sharedDefaults.set([sessionId: exitIP], forKey: exitIPKey)
@@ -84,15 +110,28 @@ enum TunnelStandaloneConnectBackoff {
 /// extension-side session events land in the log a user exports. Uses O_APPEND so a write from this
 /// process can't interleave mid-line with one from the app. Also mirrors to NSLog.
 enum TunnelLog {
+    // Same limits as the app's LogService: the app may not run for a long time to trim the file.
+    private static let maxLogSize = 1024 * 1024
+    private static let linesKept = 500
+
     static func write(_ message: String, level: String = "info") {
         NSLog("[WireDog] \(message)")
         guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: TunnelConfig.appGroupIdentifier) else { return }
         let path = dir.appendingPathComponent("service_logs.txt").path
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] [\(level.uppercased())] [Ext] \(message)\n"
+        trimIfTooLarge(path)
         let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
         guard fd >= 0 else { return }
         defer { close(fd) }
         _ = line.withCString { Foundation.write(fd, $0, strlen($0)) }
+    }
+
+    private static func trimIfTooLarge(_ path: String) {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        guard let size = attributes?[.size] as? Int, size > maxLogSize,
+              let content = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        let kept = content.components(separatedBy: "\n").suffix(linesKept).joined(separator: "\n")
+        try? kept.write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     static func short(_ sessionId: String?) -> String {

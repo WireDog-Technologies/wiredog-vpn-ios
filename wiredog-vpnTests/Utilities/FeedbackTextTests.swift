@@ -8,6 +8,13 @@ struct FeedbackTextTests {
         #expect(FeedbackText.sanitize("It's too pricey, honestly (for me).") == "It's too pricey, honestly (for me).")
     }
 
+    @Test func straightensCurlyQuotesInsteadOfDroppingThem() {
+        let typed = "I don\u{2019}t need \u{2018}more\u{2019} \u{201C}speed\u{201D}"
+        let expected = "I don't need 'more' \"speed\""
+        #expect(FeedbackText.sanitize(typed) == expected)
+        #expect(FeedbackText.filterWhileTyping(typed) == expected)
+    }
+
     @Test func dropsMarkupAndScriptCharacters() {
         #expect(FeedbackText.sanitize("<script>alert(1)</script>") == "scriptalert(1)/script")
         #expect(FeedbackText.sanitize("`rm -rf` {{x}} \\ <img src=x>") == "rm -rf x img srcx")

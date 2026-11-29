@@ -18,6 +18,7 @@ enum APIEndpoint {
     case vpnStatus
     case appConfig
     case announcements
+    case whoami
     case deleteAccount
     case forgotPassword
     case verifyResetCode
@@ -57,6 +58,8 @@ enum APIEndpoint {
             return "/app/config"
         case .announcements:
             return "/app/announcements"
+        case .whoami:
+            return "/app/whoami"
         case .deleteAccount:
             return "/auth/account"
         case .forgotPassword:
@@ -100,7 +103,7 @@ enum APIEndpoint {
         switch self {
         case .login, .verifyTwoFactor, .ssoExchange, .logout, .connect, .disconnect, .forgotPassword, .verifyResetCode, .resetPassword, .registerStandard, .registerAnonymous, .handoffToken, .milestones, .exitFeedback, .validateIAP, .reportIssue, .startTvPairing:
             return .POST
-        case .me, .vpnStatus, .servers, .appConfig, .announcements, .accountMessages, .tvPairingStatus, .loginLookup:
+        case .me, .vpnStatus, .servers, .appConfig, .announcements, .whoami, .accountMessages, .tvPairingStatus, .loginLookup:
             return .GET
         case .deleteAccount:
             return .DELETE
@@ -124,7 +127,7 @@ enum APIEndpoint {
 
     var requiresAuth: Bool {
         switch self {
-        case .login, .verifyTwoFactor, .loginLookup, .ssoExchange, .appConfig, .announcements, .forgotPassword, .verifyResetCode, .resetPassword, .registerStandard, .registerAnonymous, .reportIssue, .startTvPairing, .tvPairingStatus:
+        case .login, .verifyTwoFactor, .loginLookup, .ssoExchange, .appConfig, .announcements, .whoami, .forgotPassword, .verifyResetCode, .resetPassword, .registerStandard, .registerAnonymous, .reportIssue, .startTvPairing, .tvPairingStatus:
             return false
         case .logout, .me, .vpnStatus, .servers, .connect, .disconnect, .deleteAccount, .handoffToken, .milestones, .exitFeedback, .accountMessages, .changePassword, .validateIAP:
             return true

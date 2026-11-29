@@ -14,8 +14,7 @@ struct ProfileView: View {
     @State private var showDeleteError = false
     @State private var showDeleteFlow = false
     // What they chose on the "Before you go" step; sent just before the account is deleted.
-    @State private var pendingDeleteReason: String?
-    @State private var pendingDeleteText = ""
+    @State private var pendingDeleteAnswer: ExitAnswer?
 
     private var user: User {
         // Prefer the profile data from authService directly to avoid
@@ -166,6 +165,7 @@ struct ProfileView: View {
                             .background(Color.vpnCardBackground)
                         }
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     // Subscription Info Card
@@ -249,6 +249,7 @@ struct ProfileView: View {
                             }
                         }
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     Spacer(minLength: 20)
@@ -370,9 +371,8 @@ struct ProfileView: View {
             Text("Please disconnect the VPN before signing out.")
         }
         .sheet(isPresented: $showDeleteFlow) {
-            DeleteAccountFlowView(profile: authService.currentUser) { reason, text in
-                pendingDeleteReason = reason
-                pendingDeleteText = text
+            DeleteAccountFlowView(profile: authService.currentUser) { answer in
+                pendingDeleteAnswer = answer
                 // Let the sheet finish closing before the confirmation comes up.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     showDeleteAlert = true
@@ -392,10 +392,10 @@ struct ProfileView: View {
             Button("Delete My Account", role: .destructive) {
                 Task {
                     do {
-                        if let reason = pendingDeleteReason {
+                        if let answer = pendingDeleteAnswer {
                             // Sent first: once the account is gone there is no session to send it with.
-                            await ExitFeedbackService.shared.submit(kind: .delete, reason: reason, text: pendingDeleteText)
-                            pendingDeleteReason = nil
+                            await ExitFeedbackService.shared.submit(kind: .delete, answer: answer)
+                            pendingDeleteAnswer = nil
                         }
                         try await authService.deleteAccount()
                         presentationMode.wrappedValue.dismiss()

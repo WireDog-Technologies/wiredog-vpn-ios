@@ -2,6 +2,8 @@ import SwiftUI
 
 struct LogsView: View {
     @Environment(\.presentationMode) var presentationMode
+    @State private var showDeleteConfirm = false
+    @State private var logsDeleted = false
 
     var body: some View {
         ZStack {
@@ -59,6 +61,7 @@ struct LogsView: View {
                         )
                     }
                 }
+                .duoCard()
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -76,10 +79,34 @@ struct LogsView: View {
                 }
                 .padding(16)
 
+                Button(action: { showDeleteConfirm = true }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: logsDeleted ? "checkmark" : "trash")
+                        Text(logsDeleted ? "Logs Deleted" : "Delete Logs")
+                    }
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(logsDeleted ? .vpnGreen : .vpnRed)
+                    .frame(maxWidth: .infinity)
+                    .padding(16)
+                    .background(Color.vpnCardBackground)
+                    .cornerRadius(8)
+                }
+                .padding(.horizontal, 16)
+
                 Spacer()
             }
         }
         .navigationBarHidden(true)
+        .onAppear { logsDeleted = false }
+        .alert("Delete Logs", isPresented: $showDeleteConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                LogService.shared.deleteLogs()
+                logsDeleted = true
+            }
+        } message: {
+            Text("This removes the application and service logs from this device.")
+        }
     }
 
     private func logRow(icon: String, title: String, subtitle: String, color: Color) -> some View {

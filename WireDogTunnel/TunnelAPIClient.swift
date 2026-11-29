@@ -2,7 +2,7 @@ import Foundation
 
 /// Minimal networking the extension needs to originate its own VPN session when started standalone
 /// (no `options` from the app — e.g. iOS Settings > VPN toggle). Deliberately not a reuse of the
-/// app's APIClient.swift: this only needs two calls, and keeping it separate avoids pulling the
+/// app's APIClient.swift: this only needs a few calls, and keeping it separate avoids pulling the
 /// app's full networking/decoding surface into the extension's tighter memory budget.
 enum TunnelAPIError: Error {
     case unauthorized
@@ -10,6 +10,15 @@ enum TunnelAPIError: Error {
     case networkError(Error)
     case decodingFailed
 }
+
+#if os(iOS)
+enum TunnelAccessStatus {
+    case active(until: Date?)
+    case ended(TunnelAccessEndedReason)
+    /// The backend could not be asked, or its answer made no sense. Never ends a tunnel.
+    case unknown
+}
+#endif
 
 struct TunnelConnectResult {
     let wgConfig: String
@@ -64,12 +73,7 @@ enum TunnelAPIClient {
             throw TunnelAPIError.requestFailed(httpResponse.statusCode)
         }
 
-        if let refreshedToken = httpResponse.value(forHTTPHeaderField: "X-Refreshed-Token") {
-            // Not persisted here — TunnelKeychain has no write path, kept read-only deliberately so
-            // the extension can't diverge from whatever the app itself last wrote/trusts. The app
-            // will pick up its own renewal on its next authenticated call.
-            _ = refreshedToken
-        }
+        saveRefreshedToken(from: httpResponse, sentWith: token)
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sessionId = json["sessionId"] as? String,
@@ -81,6 +85,54 @@ enum TunnelAPIClient {
         let exitIp = (json["server"] as? [String: Any])?["exitIp"] as? String
         return TunnelConnectResult(wgConfig: wgConfig, sessionId: sessionId, exitIp: exitIp)
     }
+
+    private static func saveRefreshedToken(from response: HTTPURLResponse, sentWith token: String) {
+        guard let refreshed = response.value(forHTTPHeaderField: "X-Refreshed-Token") else { return }
+        TunnelKeychain.replaceAuthToken(refreshed, ifStillStored: token)
+    }
+
+    #if os(iOS)
+    /// Asks /auth/me whether this account may still use the service. The entitlement rule mirrors
+    /// UserProfile.hasEntitlement in the app; keep the two in step.
+    static func accessStatus(token: String) async -> TunnelAccessStatus {
+        var request = URLRequest(url: TunnelConfig.apiBaseURL.appendingPathComponent("/auth/me"))
+        request.timeoutInterval = connectTimeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let httpResponse = response as? HTTPURLResponse else {
+            return .unknown
+        }
+        if httpResponse.statusCode == 401 { return .ended(.signIn) }
+
+        saveRefreshedToken(from: httpResponse, sentWith: token)
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+
+        // A deleted account. Matched on the backend's own message, so that a stray 404 from a bad
+        // deploy or a proxy cannot disconnect everyone.
+        if httpResponse.statusCode == 404, json?["error"] as? String == "Account not found" {
+            return .ended(.signIn)
+        }
+        guard httpResponse.statusCode == 200, let json, json["id"] != nil else { return .unknown }
+
+        if json["subscriptionManagedByOrganization"] as? Bool == true {
+            return (json["isActive"] as? Bool ?? true) ? .active(until: nil) : .ended(.subscription)
+        }
+        guard let expiryString = json["subscriptionExpiresAt"] as? String else { return .ended(.subscription) }
+        guard let expiry = parseDate(expiryString) else { return .unknown }
+        return expiry > Date() ? .active(until: expiry) : .ended(.subscription)
+    }
+
+    private static func parseDate(_ string: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: string) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: string)
+    }
+    #endif
 
     static func disconnect(token: String, sessionId: String) async throws {
         var request = URLRequest(url: TunnelConfig.apiBaseURL.appendingPathComponent("/vpn/disconnect"))

@@ -148,7 +148,13 @@
 				Views/Auth/PrivacyDisclosureView.swift,
 				Views/Auth/StandardAccountView.swift,
 				Views/Connect/BroadcastListView.swift,
+				Views/Connect/ConnectComponents.swift,
 				Views/Connect/ConnectView.swift,
+				Views/Duo/DuoComponents.swift,
+				Views/Duo/DuoDevice.swift,
+				Views/Duo/DuoLandscapeView.swift,
+				Views/Duo/DuoModifiers.swift,
+				Views/Duo/DuoPortraitView.swift,
 				Views/MainTabView.swift,
 				Views/Servers/ServersView.swift,
 				Views/Settings/ChangeLogView.swift,
@@ -622,7 +628,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WireDogTunnel/WireDogTunnelDebug.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = WireDogTunnel/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = WireDogTunnel;
@@ -637,7 +643,7 @@
 					"$(inherited)",
 					"$(PROJECT_DIR)/WireDogTunnel/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = "$(inherited)";
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
@@ -662,7 +668,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WireDogTunnel/WireDogTunnel.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = WireDogTunnel/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = WireDogTunnel;
@@ -677,7 +683,7 @@
 					"$(inherited)",
 					"$(PROJECT_DIR)/WireDogTunnel/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = "$(inherited)";
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
@@ -830,7 +836,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "wiredog-vpn/wiredog-vpnDebug.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_ASSET_PATHS = "\"wiredog-vpn/Preview Content\"";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -850,7 +856,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wiredog.vpn;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -875,7 +881,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "wiredog-vpn/wiredog-vpn.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_ASSET_PATHS = "\"wiredog-vpn/Preview Content\"";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -895,7 +901,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wiredog.vpn;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

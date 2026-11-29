@@ -89,6 +89,19 @@ class LogService {
         return content.isEmpty ? "No logs available." : content
     }
 
+    // MARK: - Delete
+
+    /// Removes both log files, including the lines the tunnel extension wrote.
+    func deleteLogs() {
+        guard let containerURL = containerURL else { return }
+        // On the write queue, so entries already queued are written first and then removed too.
+        queue.sync {
+            for file in [appLogFile, serviceLogFile] {
+                try? FileManager.default.removeItem(at: containerURL.appendingPathComponent(file))
+            }
+        }
+    }
+
     // MARK: - Truncate
 
     private func truncateLogFile(at url: URL) {

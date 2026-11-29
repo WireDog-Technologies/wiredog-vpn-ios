@@ -3,22 +3,13 @@ import UIKit
 
 struct ConnectView: View {
     @ObservedObject var vpnManager: VPNManager
-    @ObservedObject private var broadcastService = BroadcastService.shared
+    /// Set on the Duo inner display, where the server list sits beside this view: the server
+    /// card stops opening the selector sheet and a settings button joins the logo row.
+    var onOpenSettings: (() -> Void)? = nil
     @ObservedObject private var authService = AuthService.shared
     @State private var showServerDetails = false
     @State private var showServerSelector = false
     @State private var showAnnouncements = false
-    @State private var isPulsing = false
-    @State private var envelopePulse = false
-    @State private var showExitSheet = false
-
-    private var activeAnnouncements: [BroadcastMessage] {
-        broadcastService.activeMessages()
-    }
-
-    private var unreadAnnouncementCount: Int {
-        broadcastService.unreadCount()
-    }
 
     // Unpaid accounts see an upgrade card where the connection timer would be, so the paywall
     // stays reachable after they dismiss it. Same exclusions as the up-front paywall: an
@@ -33,27 +24,9 @@ struct ConnectView: View {
 
     var statusColor: Color { vpnManager.statusColor }
 
-    var isTransitioning: Bool {
-        if vpnManager.isFetchingNetworkInfo {
-            return true
-        }
-        switch vpnManager.connectionState {
-        case .connecting, .disconnecting, .reconnecting:
-            return true
-        case .connected, .disconnected:
-            return false
-        }
-    }
+    var isTransitioning: Bool { vpnManager.isShowingTransition }
 
-    var locationText: String {
-        if isTransitioning {
-            return "Loading..."
-        }
-        if vpnManager.connectionState == .connected, let server = vpnManager.selectedServer {
-            return server.gatewayName ?? "\(server.city ?? server.countryName), \(server.countryCode)"
-        }
-        return vpnManager.currentLocation ?? "Unknown"
-    }
+    var locationText: String { vpnManager.displayLocation }
 
     var protectionLabel: String {
         vpnManager.connectionState == .connected ? "Protected" : "Unprotected"
@@ -78,38 +51,30 @@ struct ConnectView: View {
                         .frame(height: 52)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
+                // With the Duo's settings gear on the right, the envelope mirrors it on the left
+                // so the pair doesn't crowd the logo. Elsewhere it stays on the right.
+                .overlay(alignment: .leading) {
+                    if onOpenSettings != nil {
+                        AnnouncementsButton(showAnnouncements: $showAnnouncements)
+                            .padding(.leading, 32)
+                            // Nudged down to sit level with the gear.
+                            .offset(y: 2)
+                    }
+                }
                 .overlay(alignment: .trailing) {
-                    // Announcements — envelope icon, vertically centered on the logo row.
-                    // Hidden entirely when there's nothing relevant to show.
-                    if !activeAnnouncements.isEmpty {
-                        Button(action: { showAnnouncements = true }) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "envelope")
-                                    .font(.system(size: 20, weight: .medium))
-                                    .foregroundColor(.vpnTextPrimary)
-                                    .scaleEffect(envelopePulse ? 1.2 : 1.0)
-                                    .animation(.easeInOut(duration: 0.3).repeatCount(3, autoreverses: true), value: envelopePulse)
-
-                                if unreadAnnouncementCount > 0 {
-                                    Text(unreadAnnouncementCount > 9 ? "9+" : "\(unreadAnnouncementCount)")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .frame(minWidth: 16, minHeight: 16)
-                                        .background(Circle().fill(Color.vpnRed))
-                                        .offset(x: 10, y: -8)
-                                }
-                            }
+                    HStack(spacing: 16) {
+                        if onOpenSettings == nil {
+                            AnnouncementsButton(showAnnouncements: $showAnnouncements)
                         }
-                        .padding(.trailing, 32)
-                        .offset(y: -1)
-                        .onChange(of: unreadAnnouncementCount) { count in
-                            guard count > 0 else { return }
-                            envelopePulse = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                envelopePulse = false
+                        if let onOpenSettings {
+                            Button(action: onOpenSettings) {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundColor(.vpnTextSecondary)
                             }
                         }
                     }
+                    .padding(.trailing, 32)
                 }
                 .padding(.top, 12)
                 .padding(.bottom, 20)
@@ -135,7 +100,7 @@ struct ConnectView: View {
                                 .font(.system(size: 12))
                                 .foregroundColor(.vpnTextSecondary)
 
-                            Text(isTransitioning ? "Loading..." : (vpnManager.publicIP ?? (vpnManager.connectionState == .connected ? "Unknown" : "Loading...")))
+                            Text(vpnManager.displayIP)
                                 .font(.custom("Iosevka Term Extended", size: 16))
                                 .foregroundColor(vpnManager.connectionState == .connected ? statusColor : .vpnRed)
                         }
@@ -156,41 +121,26 @@ struct ConnectView: View {
                 Spacer()
 
                 // Large Shield Power Button
-                VStack(spacing: 24) {
-                    ZStack {
-                        if vpnManager.connectionState == .connecting || vpnManager.connectionState == .reconnecting {
-                            Circle()
-                                .fill(statusColor.opacity(0.2))
-                                .frame(width: 200, height: 200)
-                                .scaleEffect(isPulsing ? 1.2 : 1.0)
-                                .opacity(isPulsing ? 0 : 0.5)
-                                .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: false), value: isPulsing)
-                                .onAppear { isPulsing = true }
-                                .onDisappear { isPulsing = false }
+                // The explanation under an unhealthy status needs room, which small screens only
+                // have if the button gives some up.
+                VStack(spacing: vpnManager.statusDetail == nil ? 24 : 14) {
+                    PowerButton(vpnManager: vpnManager, scale: vpnManager.statusDetail == nil ? 1 : 0.72)
+
+                    VStack(spacing: 8) {
+                        Text(statusText)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(statusColor)
+                            .tracking(0.5)
+
+                        if let detail = vpnManager.statusDetail {
+                            Text(detail)
+                                .font(.system(size: 13))
+                                .foregroundColor(.vpnTextSecondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 32)
                         }
-
-                        Circle()
-                            .stroke(statusColor, lineWidth: 4)
-                            .frame(width: 180, height: 180)
-
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 140, height: 140)
-
-                        Image(systemName: vpnManager.statusIconName)
-                            .font(.system(size: 56, weight: .regular))
-                            .foregroundColor(.vpnBackground)
                     }
-                    .onTapGesture {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.impactOccurred()
-                        vpnManager.toggleConnection()
-                    }
-
-                    Text(statusText)
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(statusColor)
-                        .tracking(0.5)
                 }
 
                 Spacer()
@@ -228,112 +178,23 @@ struct ConnectView: View {
                     .padding(.bottom, 16)
                 }
 
-                // While a free trial is running, say how long is left.
-                if let user = authService.currentUser, user.isInFreeTrial, let end = user.trialEndsAt {
-                    TrialBanner(endsAt: end)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
-                }
-
                 // Server Info Card — always tappable to open server selector
                 if let server = vpnManager.selectedServer {
                     Button(action: { showServerSelector = true }) {
                         ServerInfoCard(server: server)
                     }
+                    .disabled(onOpenSettings != nil)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 20)
                 }
             }
         }
-        .sheet(isPresented: $showAnnouncements) {
-            BroadcastListView(broadcastService: broadcastService)
-        }
-        .sheet(isPresented: $showServerDetails) {
-            if let server = vpnManager.selectedServer {
-                ServerDetailsSheet(
-                    server: server,
-                    connectionDuration: vpnManager.connectionDuration,
-                    originalIP: vpnManager.originalIP,
-                    vpnIP: vpnManager.publicIP,
-                    isConnected: vpnManager.connectionState == .connected
-                )
-            }
-        }
-        .sheet(isPresented: $showServerSelector) {
-            if #available(iOS 16, *) {
-                ServerSelectorSheet(vpnManager: vpnManager)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.hidden)
-            } else {
-                ServerSelectorSheet(vpnManager: vpnManager)
-            }
-        }
-        .alert("Error", isPresented: Binding(
-            get: { vpnManager.errorMessage != nil },
-            set: { if !$0 { vpnManager.errorMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(vpnManager.errorMessage ?? "")
-        }
-        .sheet(isPresented: Binding(
-            get: { vpnManager.needsSubscription },
-            set: { if !$0 { vpnManager.needsSubscription = false } }
-        ), onDismiss: handlePaywallDismissed) {
-            SubscriptionSheet {
-                vpnManager.needsSubscription = false
-                if let server = vpnManager.pendingServer {
-                    vpnManager.connect(to: server)
-                }
-            }
-        }
-        .sheet(isPresented: $showExitSheet) {
-            PaywallExitSheet { reason in
-                // Kept on this device so reminder wording can match it.
-                ReminderService.shared.recordExitReason(reason, for: authService.currentUser)
-            }
-        }
-    }
-
-    /// Called whenever the paywall closes. A first-time visitor who leaves without buying is
-    /// counted once, then asked once (per account) what is holding them back.
-    private func handlePaywallDismissed() {
-        guard let user = authService.currentUser, user.isUnpaidNeverPaid else { return }
-        MilestoneService.shared.record(.paywallDismissed)
-
-        let shownKey = "paywall_exit_shown_\(user.id)"
-        guard !UserDefaults.standard.bool(forKey: shownKey) else { return }
-        UserDefaults.standard.set(true, forKey: shownKey)
-
-        // Let the paywall finish closing before the next sheet comes up.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            showExitSheet = true
-        }
-    }
-}
-
-// Shown on the Connect screen while a free trial is running.
-private struct TrialBanner: View {
-    let endsAt: Date
-
-    private var text: String {
-        let days = max(Calendar.current.dateComponents([.day], from: Date(), to: endsAt).day ?? 0, 0)
-        if days == 0 { return "Your free trial ends today" }
-        return "Your free trial ends in \(days) day\(days == 1 ? "" : "s")"
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "gift.fill")
-                .foregroundColor(.vpnRedMedium)
-            Text(text)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.vpnTextPrimary)
-            Spacer()
-        }
-        .padding(12)
-        .background(Color.vpnCardBackground)
-        .cornerRadius(10)
+        .connectSheets(
+            vpnManager: vpnManager,
+            showAnnouncements: $showAnnouncements,
+            showServerDetails: $showServerDetails,
+            showServerSelector: $showServerSelector
+        )
     }
 }
 

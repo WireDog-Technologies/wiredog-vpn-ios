@@ -14,6 +14,7 @@ enum VPNError: LocalizedError {
     case anotherVPNActive
     case cancelled
     case deviceLimitReached
+    case accessEnded(String)
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +40,8 @@ enum VPNError: LocalizedError {
             return "Connection cancelled"
         case .deviceLimitReached:
             return "You've reached your 5-device limit. Disconnect another device to continue."
+        case .accessEnded(let message):
+            return message
         }
     }
 }
@@ -57,10 +60,15 @@ class VPNService: ObservableObject {
     @Published var error: VPNError?
     @Published var isReconnecting = false
     @Published var isConnectionHealthy = true
+    /// Whether the saved VPN profile blocks traffic that can't use the tunnel. Read from the profile,
+    /// not the setting, which can differ until the next connect. Always false on tvOS.
+    @Published private(set) var isKillSwitchActive = false
 
     private var vpnManager: VPNTunnelManaging?
     // True from the start of connect() until it returns or throws. See the guard in connect().
     private var connectInFlight = false
+    /// True from the start of a connect until startVPNTunnel has been called.
+    private var isPreparingTunnel = false
     // Guards against firing two concurrent /disconnect calls for the same session — e.g.
     // loadVPNManager()'s cold-start retry and the willEnterForeground retry can both fire within
     // the same launch (SwiftUI's scene lifecycle posts willEnterForeground even on a cold start).
@@ -81,14 +89,12 @@ class VPNService: ObservableObject {
     private var lastLANAccessEnabled = true
     private var lastBlockAdsEnabled = true
     private var lastBlockMalwareEnabled = true
-    private var lastSuccessfulHandshake: Date?
-    private var lastStatsResponse: Date?
+    private var health = TunnelHealth()
     private var foregroundedAt: Date?
     private var connectedSince: Date?
     // WireGuard renegotiates session keys every 120s (REKEY_AFTER_TIME). last_handshake_time_sec is only
     // updated on a full cryptographic handshake — NOT on keepalive packets. A healthy connection can
     // legitimately have a handshake up to ~180s old, so the threshold must exceed that.
-    private static let staleHandshakeThreshold: TimeInterval = 190
     private static let foregroundGracePeriod: TimeInterval = 8
     // A connection that drops before staying up this long never really established — clean up its
     // backend session slot immediately instead of blindly reconnecting and leaking another increment.
@@ -127,7 +133,7 @@ class VPNService: ObservableObject {
         self.tunnelManagerProvider = tunnelManagerProvider
 
         if autoLoadOnInit {
-            Task {
+            initialLoad = Task {
                 await loadVPNManager()
             }
         }
@@ -153,8 +159,12 @@ class VPNService: ObservableObject {
                 self.hasHandledFirstForegroundEvent = true
             }
 
+            Task { @MainActor in await self.releaseBlockIfAccessEnded() }
+
             guard self.connectionState == .connected else { return }
-            self.isConnectionHealthy = true
+            if !self.health.isAwaitingNewHandshake {
+                self.isConnectionHealthy = true
+            }
             self.foregroundedAt = Date()
         }
     }
@@ -186,6 +196,26 @@ class VPNService: ObservableObject {
                 LogService.shared.logService("CONN_COUNTER [\(context)]: status check failed: \(error.localizedDescription)", level: .warning)
             }
         }
+    }
+
+    // MARK: - Tunnel State
+
+    private var initialLoad: Task<Void, Never>?
+
+    /// Returns once the system VPN profile has been read at launch. Until then the connection
+    /// state is only its default, which says "disconnected" even over a live tunnel.
+    func waitUntilLoaded() async {
+        await initialLoad?.value
+    }
+
+    /// True only when nothing is up or coming up: the system reports no tunnel, and no connect or
+    /// reconnect is under way. False when the profile could not be read.
+    var isTunnelDown: Bool {
+        guard let status = vpnManager?.vpnConnection.status else { return false }
+        return (status == .disconnected || status == .invalid)
+            && connectionState == .disconnected
+            && !isReconnecting
+            && !connectInFlight
     }
 
     // MARK: - VPN Manager Setup
@@ -234,6 +264,7 @@ class VPNService: ObservableObject {
                 LogService.shared.logService("CONN_COUNTER: \(owed.count) unconfirmed /disconnect owed at launch: \(owed.map(Self.short).joined(separator: ","))", level: .warning)
             }
             retryPendingDisconnects()
+            await releaseBlockIfAccessEnded()
             logConnectionCounter("app launch")
         } catch {
             LogService.shared.logService("VPN manager load failed: \(error)", level: .error)
@@ -309,7 +340,10 @@ class VPNService: ObservableObject {
             throw VPNError.alreadyConnecting
         }
         connectInFlight = true
-        defer { connectInFlight = false }
+        defer {
+            connectInFlight = false
+            isPreparingTunnel = false
+        }
 
         // Verify subscription before attempting to connect
         guard authService.isAuthenticated else {
@@ -340,11 +374,13 @@ class VPNService: ObservableObject {
             throw VPNError.subscriptionExpired
         }
 
+        // The account was just verified, so anything the tunnel recorded earlier is out of date.
+        Self.sharedDefaults.removeObject(forKey: Self.accessEndedKey)
         connectionState = .connecting
+        isPreparingTunnel = true
         error = nil
         isConnectionHealthy = true
-        lastSuccessfulHandshake = nil
-        lastStatsResponse = nil
+        health = TunnelHealth()
         connectedSince = nil
         if !isReconnecting {
             userInitiatedDisconnect = false
@@ -409,10 +445,10 @@ class VPNService: ObservableObject {
             // isEnabled to false, which surfaces as NEVPNError.configurationDisabled on start.
             manager.isEnabled = true
 
-            // TODO: Confirm with backend that WireGuard keypairs are rotated on every /connect call.
-            // If keys are long-lived (same key reused across sessions), add server-side rotation.
-            // Store config in provider configuration
-            protocolConfig.providerConfiguration = ["wgConfig": wgConfig]
+            // The config holds the private key, so it is never saved in the system VPN profile: the
+            // tunnel gets it through the start options below, or fetches a new one when iOS starts
+            // it without the app. Setting nil also clears the copy that older versions saved.
+            protocolConfig.providerConfiguration = nil
 
             // Save preferences
             try await manager.saveToPreferences()
@@ -428,6 +464,7 @@ class VPNService: ObservableObject {
             // one down for us. See startTunnelWithAutoSwapRetry for the retry-on-conflict path.
             let options: [String: NSObject] = ["wgConfig": wgConfig as NSObject]
             try await startTunnelWithAutoSwapRetry(manager: manager, options: options)
+            isPreparingTunnel = false
 
             // The tunnel just started — if a cancel landed in the narrow window right around this
             // call, tear it back down immediately rather than leaving an untracked live tunnel.
@@ -596,7 +633,9 @@ class VPNService: ObservableObject {
 
         // Disable kill switch before stopping tunnel so the user has internet while disconnected.
         // It will be re-enabled on the next connect if the setting is still on.
-        if lastKillSwitchEnabled, let manager = vpnManager {
+        // Asked of the profile itself: lastKillSwitchEnabled is false after a relaunch, which used
+        // to leave on-demand on, so iOS restarted the tunnel right after Disconnect.
+        if let manager = vpnManager, manager.isOnDemandEnabled {
             configureKillSwitch(enabled: false, for: manager)
             try? await manager.saveToPreferences()
             try? await manager.loadFromPreferences()
@@ -682,8 +721,8 @@ class VPNService: ObservableObject {
     /// the session-clearing paths can never be shown for a different session.
     nonisolated static let exitIPKey = "vpn_exit_ip"
 
-    /// The exit IP the backend assigned to the current session, if known. Shown in place of an
-    /// ipify lookup so the exit IP is never sent to a third party.
+    /// The exit IP the backend assigned to the current session, if known. Shown while connected,
+    /// instead of looking the address up through the tunnel.
     var currentExitIP: String? {
         // Shared value first: a session the extension started on its own (iOS Settings, on-demand)
         // is only in shared storage until the app next relaunches.
@@ -701,6 +740,16 @@ class VPNService: ObservableObject {
             sharedDefaults.removeObject(forKey: exitIPKey)
         }
     }
+    /// Session ids the extension couldn't release itself ("vpn_extension_unreleased" ↔
+    /// TunnelStorage). Moved into the pending list so they are retried like any other.
+    nonisolated static let extensionUnreleasedKey = "vpn_extension_unreleased"
+
+    private nonisolated static func adoptExtensionUnreleasedSessions() {
+        guard let ids = sharedDefaults.stringArray(forKey: extensionUnreleasedKey) else { return }
+        ids.forEach(addPendingDisconnect)
+        sharedDefaults.removeObject(forKey: extensionUnreleasedKey)
+    }
+
     private nonisolated static var sharedDefaults: UserDefaults {
         UserDefaults(suiteName: Config.appGroupIdentifier) ?? .standard
     }
@@ -733,9 +782,63 @@ class VPNService: ObservableObject {
     /// decrements on every valid call), so cleanupOrphanedSession()'s per-session in-flight guard is
     /// what keeps a repeated retry from double-decrementing a session that's already being retried.
     func retryPendingDisconnects() {
+        Self.adoptExtensionUnreleasedSessions()
         for sessionId in Self.pendingDisconnectIds() {
             cleanupOrphanedSession(sessionId, reason: "retrying pending disconnect from previous launch")
         }
+    }
+
+    // MARK: - Access Ended
+
+    /// Written by the tunnel extension ("vpn_access_ended" ↔ TunnelStorage) when it ends itself
+    /// because the account lost access.
+    nonisolated static let accessEndedKey = "vpn_access_ended"
+    private var isReleasingBlock = false
+
+    private var accessEndedReason: String? {
+        Self.sharedDefaults.string(forKey: Self.accessEndedKey)
+    }
+
+    /// Turns off the kill switch and on-demand after the tunnel ended itself, so the device is not
+    /// left without internet. Needs no network. The record is kept if saving fails, to retry on the
+    /// next launch or foreground.
+    func releaseBlockIfAccessEnded() async {
+        guard let reason = accessEndedReason, let manager = vpnManager, !isReleasingBlock else { return }
+        isReleasingBlock = true
+        defer { isReleasingBlock = false }
+
+        userInitiatedDisconnect = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempts = 0
+
+        do {
+            try await manager.loadFromPreferences()
+            configureKillSwitch(enabled: false, for: manager)
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            LogService.shared.logService("Access ended: could not remove the kill switch: \(error.localizedDescription)", level: .error)
+            return
+        }
+        manager.vpnConnection.stopVPNTunnel()
+        stopStatisticsPolling()
+        Self.sharedDefaults.removeObject(forKey: Self.accessEndedKey)
+
+        if let held = sessionId ?? Self.sharedDefaults.string(forKey: Self.sessionIdKey) {
+            cleanupOrphanedSession(held, reason: "account access ended")
+        }
+        sessionId = nil
+        Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
+        currentServerId = nil
+        currentGatewayId = nil
+        connectedSince = nil
+
+        LogService.shared.logService("Access ended (\(reason)): VPN turned off and kill switch removed", level: .warning)
+        error = .accessEnded(reason == "signIn"
+            ? "The VPN was turned off because you were signed out."
+            : "Your subscription is no longer active, so the VPN was turned off.")
     }
 
     // MARK: - Status Observation
@@ -757,7 +860,19 @@ class VPNService: ObservableObject {
         }
     }
 
+    private func refreshKillSwitchState() {
+        #if os(iOS)
+        let active = (vpnManager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks ?? false
+        #else
+        let active = false
+        #endif
+        if active != isKillSwitchActive {
+            isKillSwitchActive = active
+        }
+    }
+
     func updateConnectionState() {
+        refreshKillSwitchState()
         guard let status = vpnManager?.vpnConnection.status else {
             connectionState = .disconnected
             return
@@ -765,13 +880,24 @@ class VPNService: ObservableObject {
 
         switch status {
         case .invalid, .disconnected:
+            // Until the tunnel has been started there is nothing to drop. Saving a new VPN profile
+            // (first install) still reports "disconnected", and treating that as a drop released
+            // the session just granted, leaving the tunnel up with no exit IP.
+            if isPreparingTunnel && connectionState == .connecting {
+                LogService.shared.logService("VPN status: disconnected while preparing the tunnel — ignored")
+                return
+            }
             let wasActive = connectionState == .connected || connectionState == .connecting || connectionState == .disconnecting
             LogService.shared.logService("VPN status: disconnected (wasActive=\(wasActive), userInitiated=\(userInitiatedDisconnect), session=\(Self.short(sessionId)), server=\(currentServerId ?? "none"))")
             connectionState = .disconnected
             stopStatisticsPolling()
+            health = TunnelHealth()
 
-            // Auto-reconnect on unexpected disconnect
-            if wasActive && !userInitiatedDisconnect && currentServerId != nil {
+            // Auto-reconnect on unexpected disconnect, unless the tunnel ended itself because the
+            // account lost access.
+            if accessEndedReason != nil {
+                Task { await releaseBlockIfAccessEnded() }
+            } else if wasActive && !userInitiatedDisconnect && currentServerId != nil {
                 let wasStable = connectedSince.map {
                     Date().timeIntervalSince($0) >= minimumStableConnectionDuration
                 } ?? false
@@ -908,8 +1034,7 @@ class VPNService: ObservableObject {
         if let simulated = vpnManager?.vpnConnection as? SimulatedVPNConnection {
             let stats = simulated.nextStatistics()
             statistics = stats
-            lastStatsResponse = Date()
-            lastSuccessfulHandshake = stats.lastHandshake
+            health.record(handshake: stats.lastHandshake, isPaused: false, at: Date())
             checkConnectionHealth()
             return
         }
@@ -934,11 +1059,7 @@ class VPNService: ObservableObject {
 
                 Task { @MainActor in
                     self?.statistics = stats
-                    self?.lastStatsResponse = Date()
-
-                    if let lastHandshake = stats.lastHandshake {
-                        self?.lastSuccessfulHandshake = lastHandshake
-                    }
+                    self?.health.record(handshake: stats.lastHandshake, isPaused: stats.isPaused ?? false, at: Date())
 
                     self?.checkConnectionHealth()
                 }
@@ -951,36 +1072,21 @@ class VPNService: ObservableObject {
 
     private func checkConnectionHealth() {
         guard connectionState == .connected else { return }
+        refreshKillSwitchState()
 
         // After foregrounding, give WireGuard time to complete a fresh handshake before
         // evaluating health — stale background-era timestamps would cause false positives.
-        if let foregroundedAt = foregroundedAt,
-           Date().timeIntervalSince(foregroundedAt) < Self.foregroundGracePeriod {
-            isConnectionHealthy = true
-            return
-        }
+        let inGracePeriod = foregroundedAt.map {
+            Date().timeIntervalSince($0) < Self.foregroundGracePeriod
+        } ?? false
 
-        // Use the most recent handshake we've ever seen during this session
-        if let lastHandshake = lastSuccessfulHandshake {
-            let elapsed = Date().timeIntervalSince(lastHandshake)
-            let newHealth = elapsed < Self.staleHandshakeThreshold
-            if newHealth != isConnectionHealthy && !newHealth {
-                LogService.shared.logService("Connection unhealthy: stale handshake (\(String(format: "%.1f", elapsed))s old)", level: .warning)
-            }
-            isConnectionHealthy = newHealth
-        } else if let lastResponse = lastStatsResponse {
-            // We're getting stats but have never seen a handshake — check how long we've been waiting
-            let elapsed = Date().timeIntervalSince(lastResponse)
-            let newHealth = elapsed < Self.staleHandshakeThreshold
-            if newHealth != isConnectionHealthy && !newHealth {
-                LogService.shared.logService("Connection unhealthy: no handshake response (\(String(format: "%.1f", elapsed))s)", level: .warning)
-            }
-            isConnectionHealthy = newHealth
-        } else {
-            // No stats at all yet — give it a grace period from when we connected
-            // After the threshold, mark unhealthy
-            // (stats polling starts immediately on connect, so if we still have nothing, something's wrong)
+        // nil: no statistics yet, so leave things as they are.
+        guard let healthy = health.isHealthy(at: Date(), inGracePeriod: inGracePeriod) else { return }
+        if !healthy && isConnectionHealthy {
+            let reason = health.isAwaitingNewHandshake ? "no network, waiting for a new handshake" : "no recent handshake"
+            LogService.shared.logService("Connection unhealthy: \(reason)", level: .warning)
         }
+        isConnectionHealthy = healthy
     }
 
     /// Called when the app returns to the foreground. Triggers an immediate stats fetch

@@ -5,6 +5,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var adapter: WireGuardAdapter?
     private var tunnelConfiguration: TunnelConfiguration?
+    #if os(iOS)
+    private var accessMonitor: TunnelAccessMonitor?
+    #endif
 
     // MARK: - Tunnel Lifecycle
 
@@ -13,6 +16,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // options dict only happens when iOS itself starts the tunnel — the Settings > VPN toggle, or
         // an on-demand rule evaluation — with no app process involved to hand over a fresh config.
         if let configString = options?["wgConfig"] as? String {
+            // The app only starts a tunnel after checking the account itself.
+            TunnelStorage.accessEndedReason = nil
             TunnelLog.write("CONN_COUNTER: tunnel start from app, shared session=\(TunnelLog.short(TunnelStorage.sessionId))")
             startWireGuardTunnel(configString: configString, completionHandler: completionHandler)
             return
@@ -48,6 +53,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         Task {
+            // Before /connect, so a device already at its limit can free its own slot first.
+            await releasePreviousSession(token: token)
             do {
                 let result = try await TunnelAPIClient.connect(token: token, serverId: serverId, dedicatedIpId: TunnelStorage.lastConnectedGatewayId)
                 if let existing = TunnelStorage.sessionId, existing != result.sessionId {
@@ -57,13 +64,38 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 TunnelStorage.sessionId = result.sessionId
                 TunnelStorage.setExitIP(result.exitIp, forSession: result.sessionId)
                 TunnelStandaloneConnectBackoff.recordSuccess()
+                TunnelStorage.accessEndedReason = nil
                 NSLog("[WireDog] Standalone /connect succeeded, starting tunnel")
                 startWireGuardTunnel(configString: result.wgConfig, completionHandler: completionHandler)
             } catch {
                 TunnelLog.write("CONN_COUNTER: standalone /connect failed: \(error)", level: "error")
                 TunnelStandaloneConnectBackoff.recordFailure()
+                #if os(iOS)
+                // A refused connect can mean access ended while no tunnel was up to notice (after a
+                // reboot, say). Ask once, and tell the user only the first time.
+                if TunnelStorage.accessEndedReason == nil, case .ended(let reason) = await TunnelAccessMonitor.check() {
+                    await TunnelAccessMonitor.recordEnded(reason)
+                }
+                #endif
                 completionHandler(PacketTunnelError.standaloneUnavailable)
             }
+        }
+    }
+
+    /// A session still saved at a standalone start was never released: the last tunnel ended without
+    /// stopTunnel getting to run, as happens when the phone restarts.
+    private func releasePreviousSession(token: String) async {
+        guard let previous = TunnelStorage.sessionId else { return }
+        do {
+            try await TunnelAPIClient.disconnect(token: token, sessionId: previous)
+            TunnelLog.write("CONN_COUNTER: -1 extension released previous session \(TunnelLog.short(previous)) before standalone /connect")
+        } catch {
+            TunnelStorage.addUnreleasedSession(previous)
+            TunnelLog.write("CONN_COUNTER: could not release previous session \(TunnelLog.short(previous)): \(error) — left for the app to retry", level: "error")
+        }
+        // The app may have changed it while the request was out.
+        if TunnelStorage.sessionId == previous {
+            TunnelStorage.sessionId = nil
         }
     }
 
@@ -101,12 +133,43 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             NSLog("[WireDog] Tunnel started successfully")
+            #if os(iOS)
+            self?.startAccessMonitor()
+            #endif
             completionHandler(nil)
         }
     }
 
+    #if os(iOS)
+    // MARK: - Account Access
+
+    private func startAccessMonitor() {
+        let monitor = TunnelAccessMonitor { [weak self] reason in
+            self?.endForLostAccess(reason)
+        }
+        accessMonitor = monitor
+        monitor.start(after: 15)
+    }
+
+    private func endForLostAccess(_ reason: TunnelAccessEndedReason) {
+        TunnelLog.write("access ended (\(reason.rawValue)) — stopping tunnel", level: "warning")
+        Task {
+            await TunnelAccessMonitor.recordEnded(reason)
+            // Release the device slot first; the system tears the tunnel down after the cancel.
+            notifyBackendOfDisconnectIfOwed { [weak self] in
+                self?.cancelTunnelWithError(PacketTunnelError.accessEnded)
+            }
+        }
+    }
+    #endif
+
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         TunnelLog.write("CONN_COUNTER: stopTunnel reason=\(reason.rawValue) shared session=\(TunnelLog.short(TunnelStorage.sessionId))")
+
+        #if os(iOS)
+        accessMonitor?.stop()
+        accessMonitor = nil
+        #endif
 
         adapter?.stop { [weak self] error in
             if let error = error {
@@ -174,10 +237,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        adapter.getRuntimeConfiguration { [weak self] configString in
-            let stats = self?.parseStatistics(from: configString) ?? TunnelStatistics()
-            let response = try? JSONEncoder().encode(stats)
-            completionHandler?(response)
+        adapter.getIsPaused { [weak self] isPaused in
+            adapter.getRuntimeConfiguration { configString in
+                var stats = self?.parseStatistics(from: configString) ?? TunnelStatistics()
+                stats.isPaused = isPaused
+                let response = try? JSONEncoder().encode(stats)
+                completionHandler?(response)
+            }
         }
     }
 
@@ -246,6 +312,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func wake() {
         // WireGuard handles wake gracefully
         NSLog("[WireDog] Waking up")
+        #if os(iOS)
+        // A few seconds for the network to come back first.
+        accessMonitor?.start(after: 5)
+        #endif
     }
 }
 
@@ -256,6 +326,7 @@ enum PacketTunnelError: Error, LocalizedError {
     case invalidConfiguration
     case adapterCreationFailed
     case standaloneUnavailable
+    case accessEnded
 
     var errorDescription: String? {
         switch self {
@@ -267,6 +338,8 @@ enum PacketTunnelError: Error, LocalizedError {
             return "Failed to create WireGuard adapter"
         case .standaloneUnavailable:
             return "Unable to start VPN without the app — sign in or connect from WireDog VPN first"
+        case .accessEnded:
+            return "This account no longer has access to WireDog VPN"
         }
     }
 }
@@ -287,6 +360,7 @@ struct TunnelStatistics: Codable {
     let bytesReceived: UInt64
     let bytesSent: UInt64
     let lastHandshake: Date?
+    var isPaused: Bool?
 
     init(bytesReceived: UInt64 = 0, bytesSent: UInt64 = 0, lastHandshake: Date? = nil) {
         self.bytesReceived = bytesReceived

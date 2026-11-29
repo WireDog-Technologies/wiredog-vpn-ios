@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LoginView: View {
     @StateObject private var authService = AuthService.shared
+    @ObservedObject private var duo = DuoDevice.shared
     @Namespace private var tabIndicator
     @State private var selectedTab = 0
     @State private var email = ""
@@ -29,53 +30,26 @@ struct LoginView: View {
                 Color.vpnBackground
                     .ignoresSafeArea()
 
-                VStack(spacing: 0) {
-                    // Logo and title
-                    VStack(spacing: 8) {
-                        Image("WireDog Head Logo")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 125)
+                if duo.isFoldable {
+                    duoContent
+                } else {
+                    VStack(spacing: 0) {
+                        logo(headHeight: 125, textHeight: 75)
+                            .padding(.top, 40)
+                            .padding(.bottom, 20)
 
-                        Image("WireDog Text Logo")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 75)
+                        loginControls
+
+                        Spacer()
                     }
-                    .padding(.top, 40)
-                    .padding(.bottom, 20)
-
-                    // Tab selector
-                    HStack(spacing: 0) {
-                        TabButton(title: "Standard Login", isSelected: selectedTab == 0, namespace: tabIndicator) {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { selectedTab = 0 }
-                        }
-                        TabButton(title: "Anonymous Login", isSelected: selectedTab == 1, namespace: tabIndicator) {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { selectedTab = 1 }
-                        }
-                    }
-                    .padding(.horizontal, 24)
-
-                    // Login forms
-                    VStack(spacing: 20) {
-                        if selectedTab == 0 {
-                            standardLoginForm
-                        } else {
-                            anonymousLoginForm
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 32)
-
-                    Spacer()
-
-                    // Invisible link that pushes the 2FA code screen once a login asks for it.
-                    NavigationLink(
-                        destination: TwoFactorCodeView(challengeToken: twoFactorChallenge ?? ""),
-                        isActive: $showTwoFactor
-                    ) { EmptyView() }
-                    .hidden()
                 }
+
+                // Invisible link that pushes the 2FA code screen once a login asks for it.
+                NavigationLink(
+                    destination: TwoFactorCodeView(challengeToken: twoFactorChallenge ?? "").duoColumn(),
+                    isActive: $showTwoFactor
+                ) { EmptyView() }
+                .hidden()
             }
             .alert("Login Error", isPresented: $showError) {
                 Button("OK", role: .cancel) {}
@@ -93,6 +67,86 @@ struct LoginView: View {
         .navigationViewStyle(.stack)
         .sheet(isPresented: $showSSO) {
             SSOLoginView(prefilledEmail: email)
+        }
+    }
+
+    // MARK: - Layout
+
+    private func logo(headHeight: CGFloat, textHeight: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            Image("WireDog Head Logo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: headHeight)
+
+            Image("WireDog Text Logo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: textHeight)
+        }
+    }
+
+    @ViewBuilder
+    private var loginControls: some View {
+        // Tab selector
+        HStack(spacing: 0) {
+            TabButton(title: "Standard Login", isSelected: selectedTab == 0, namespace: tabIndicator) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { selectedTab = 0 }
+            }
+            TabButton(title: "Anonymous Login", isSelected: selectedTab == 1, namespace: tabIndicator) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { selectedTab = 1 }
+            }
+        }
+        .padding(.horizontal, 24)
+
+        // Login forms
+        VStack(spacing: 20) {
+            if selectedTab == 0 {
+                standardLoginForm
+            } else {
+                anonymousLoginForm
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 32)
+    }
+
+    /// Folding iPhones. Sideways, the logo and form take one half each so the fold runs between
+    /// them. The short outer display gets a smaller logo. Both scroll if space runs out.
+    private var duoContent: some View {
+        GeometryReader { proxy in
+            if DuoLayout.isWide(proxy.size) {
+                // The side insets are unequal, so find the fold from the full screen width.
+                let insets = proxy.safeAreaInsets
+                let leftWidth = (proxy.size.width + insets.leading + insets.trailing) / 2 - insets.leading
+
+                HStack(spacing: 0) {
+                    logo(headHeight: 160, textHeight: 80)
+                        .padding(.horizontal, 32)
+                        .frame(width: leftWidth, height: proxy.size.height)
+
+                    ScrollView {
+                        VStack(spacing: 0) { loginControls }
+                            .padding(.top, 16)
+                            .frame(minHeight: proxy.size.height)
+                    }
+                    .duoScrollsOnlyIfNeeded()
+                    .frame(width: proxy.size.width - leftWidth)
+                }
+            } else {
+                let short = proxy.size.height < 800
+                ScrollView {
+                    VStack(spacing: 0) {
+                        logo(headHeight: short ? 64 : 125, textHeight: short ? 42 : 75)
+                            .padding(.top, short ? 8 : 40)
+                            .padding(.bottom, short ? 8 : 20)
+
+                        loginControls
+                    }
+                    .frame(minHeight: proxy.size.height)
+                }
+                .duoScrollsOnlyIfNeeded()
+            }
         }
     }
 
@@ -115,6 +169,8 @@ struct LoginView: View {
                 .textContentType(.emailAddress)
                 .keyboardType(.emailAddress)
                 .autocapitalization(.none)
+                // Predictive text redraws the bar above the keyboard on every keystroke.
+                .disableAutocorrection(true)
                 .onChange(of: email) { newValue in
                     let sanitized = sanitizeEmail(newValue)
                     if sanitized != newValue { email = sanitized }
@@ -143,7 +199,7 @@ struct LoginView: View {
             .padding(.top, 8)
 
             // Create an account link
-            NavigationLink(destination: CreateAccountView()) {
+            NavigationLink(destination: CreateAccountView().duoColumn()) {
                 Text("Create an Account")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundColor(.clear)
@@ -248,7 +304,7 @@ struct LoginView: View {
             .padding(.top, 8)
 
             // Create an account link
-            NavigationLink(destination: CreateAccountView()) {
+            NavigationLink(destination: CreateAccountView().duoColumn()) {
                 Text("Create an Account")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundColor(.clear)

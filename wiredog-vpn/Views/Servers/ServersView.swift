@@ -8,6 +8,7 @@ private struct SheetGroup: Identifiable {
 
 struct ServersView: View {
     @ObservedObject var vpnManager: VPNManager
+    @ObservedObject private var duo = DuoDevice.shared
     @State private var searchText = ""
     @State private var mapHeight: CGFloat = 0
     @State private var sheetHeight: CGFloat = 0
@@ -71,7 +72,12 @@ struct ServersView: View {
                                 vpnManager.selectServerFromMap(serverId)
                             }
                         )
-                        .frame(width: proxy.size.width, height: mapHeight)
+                        // A folding iPhone has a status column on one side, so the safe width
+                        // would leave the map short of the screen edges and visibly cut off.
+                        // The map draws at full screen width; the second frame keeps the layout
+                        // around it (and so the server list) at the safe width.
+                        .frame(width: proxy.size.width + sideInsets(proxy), height: mapHeight)
+                        .frame(width: proxy.size.width)
                         .shadow(color: Color(red: 0.7, green: 0.13, blue: 0.17).opacity(0.25), radius: 10, x: 0, y: 8)
                     }
                     .padding(.top, Self.topMapPadding)
@@ -90,7 +96,10 @@ struct ServersView: View {
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(width: proxy.size.width, height: Self.bottomGradientHeight)
+                        .frame(width: proxy.size.width + sideInsets(proxy), height: Self.bottomGradientHeight)
+                        // Each side extends by its own inset: the status column is on one side only.
+                        .padding(.leading, duo.isFoldable ? -proxy.safeAreaInsets.leading : 0)
+                        .padding(.trailing, duo.isFoldable ? -proxy.safeAreaInsets.trailing : 0)
                     }
 
                     VStack(spacing: 12) {
@@ -191,7 +200,9 @@ struct ServersView: View {
                         // Bottom padding for tab bar
                         Spacer().frame(height: 80)
                     }
-                    .background(Color.vpnBackground.padding(.bottom, -(proxy.size.height * 2)))
+                    .background(Color.vpnBackground
+                        .padding(.bottom, -(proxy.size.height * 2))
+                        .padding(.horizontal, -sideInsets(proxy)))
                 }
                 .frame(width: proxy.size.width)
 
@@ -227,6 +238,12 @@ struct ServersView: View {
         }
     }
 
+    /// Extra width the map, its fade and the sheet need to reach the screen edges past a folding
+    /// iPhone's status column. Zero on every other iPhone.
+    private func sideInsets(_ proxy: GeometryProxy) -> CGFloat {
+        duo.isFoldable ? proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing : 0
+    }
+
     private func trackSheetHeight() -> some View {
         GeometryReader { inner in
             Color.clear
@@ -243,7 +260,7 @@ struct ServersView: View {
 
 // MARK: - Status Banner (top-center PROTECTED/UNPROTECTED/CONNECTING indicator)
 
-private struct StatusBannerView: View {
+struct StatusBannerView: View {
     @ObservedObject var vpnManager: VPNManager
     @State private var isPulsing = false
 
@@ -283,6 +300,8 @@ private struct StatusBannerView: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundColor(vpnManager.statusColor)
                 .tracking(0.5)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)

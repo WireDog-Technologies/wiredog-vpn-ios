@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Server from API
 
-struct APIServer: Decodable, Identifiable {
+struct APIServer: Codable, Identifiable {
     let id: String
     let state: String
     let stateCode: String
@@ -143,11 +143,14 @@ struct TunnelStatistics: Codable, Equatable {
     let bytesReceived: UInt64
     let bytesSent: UInt64
     let lastHandshake: Date?
+    // The tunnel has no network. nil from an extension that doesn't report it.
+    let isPaused: Bool?
 
-    init(bytesReceived: UInt64 = 0, bytesSent: UInt64 = 0, lastHandshake: Date? = nil) {
+    init(bytesReceived: UInt64 = 0, bytesSent: UInt64 = 0, lastHandshake: Date? = nil, isPaused: Bool? = nil) {
         self.bytesReceived = bytesReceived
         self.bytesSent = bytesSent
         self.lastHandshake = lastHandshake
+        self.isPaused = isPaused
     }
 }
 

@@ -79,6 +79,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     // LEGAL SECTION
@@ -332,6 +333,7 @@ struct SettingsView: View {
 
                         }
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     // NOTIFICATIONS SECTION
@@ -372,6 +374,7 @@ struct SettingsView: View {
                         .padding(16)
                         .background(Color.vpnCardBackground)
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     // SUPPORT SECTION
@@ -483,6 +486,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .duoCard()
                     .padding(.vertical, 12)
 
                     Text(appVersion)

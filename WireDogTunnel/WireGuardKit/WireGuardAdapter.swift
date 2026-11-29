@@ -166,6 +166,18 @@ public class WireGuardAdapter {
         }
     }
 
+    /// Whether the backend is paused because there is no network. It reports no runtime
+    /// configuration while it is.
+    public func getIsPaused(completionHandler: @escaping (Bool) -> Void) {
+        workQueue.async {
+            if case .temporaryShutdown = self.state {
+                completionHandler(true)
+            } else {
+                completionHandler(false)
+            }
+        }
+    }
+
     /// Start the tunnel tunnel.
     /// - Parameters:
     ///   - tunnelConfiguration: tunnel configuration.

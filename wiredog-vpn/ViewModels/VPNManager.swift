@@ -28,6 +28,7 @@ class VPNManager: ObservableObject {
     /// intermediate connected/disconnected values `connectionState` genuinely passes through.
     @Published private(set) var isSwitchingServer = false
     @Published var isConnectionHealthy = true
+    @Published private(set) var isKillSwitchActive = false
     @Published var errorMessage: String?
     @Published var needsSubscription: Bool = false
     @Published var showReviewPrompt: Bool = false
@@ -40,40 +41,15 @@ class VPNManager: ObservableObject {
 
     // MARK: - Status Presentation
 
-    var statusText: String {
-        switch connectionState {
-        case .connected:
-            return isConnectionHealthy ? "PROTECTED" : "CONNECTION ISSUE"
-        case .connecting:
-            return "CONNECTING..."
-        case .disconnected:
-            return "UNPROTECTED"
-        case .disconnecting:
-            return "DISCONNECTING..."
-        case .reconnecting:
-            return "RECONNECTING..."
-        }
+    private var statusPresentation: VPNStatusPresentation {
+        VPNStatusPresentation(state: connectionState, isHealthy: isConnectionHealthy, isKillSwitchActive: isKillSwitchActive)
     }
 
-    var statusColor: Color {
-        switch connectionState {
-        case .connected:
-            return isConnectionHealthy ? .vpnGreen : Color(red: 0.894, green: 0.494, blue: 0.133)
-        case .connecting, .reconnecting, .disconnecting:
-            return Color(red: 0.824, green: 0.710, blue: 0.047)
-        case .disconnected:
-            return .vpnRed
-        }
-    }
-
-    var statusIconName: String {
-        switch connectionState {
-        case .connected:
-            return isConnectionHealthy ? "shield.fill" : "exclamationmark.shield.fill"
-        default:
-            return "shield.slash"
-        }
-    }
+    var statusText: String { statusPresentation.text }
+    var statusColor: Color { statusPresentation.color }
+    var statusIconName: String { statusPresentation.iconName }
+    /// A line explaining an unhealthy connection, nil otherwise.
+    var statusDetail: String? { statusPresentation.detail }
 
     // MARK: - Private Properties
     private var timer: Timer?
@@ -115,19 +91,14 @@ class VPNManager: ObservableObject {
         setupBindings()
         setupSettingsObserver()
 
+        // The user's own address and city. Waits for the VPN profile to load, so a tunnel that
+        // is already up is seen and no lookup is made.
+        refreshNetworkInfo()
+
         // Load initial data
         Task {
+            await loadSavedServers()
             await loadServers()
-            // Skip the ipify/ipapi lookups when the app launches with the tunnel already up: they
-            // would go out through the tunnel and hand the exit IP to a third party (and record it
-            // as the "original" IP). The .connected binding fills publicIP from the backend instead.
-            if vpnService.connectionState == .disconnected {
-                await fetchPublicIP()
-                if self.originalIP == nil, let currentIP = self.publicIP {
-                    self.originalIP = currentIP
-                }
-                await fetchGeoLocation()
-            }
             await measureLatencies()
             startLatencyPolling()
         }
@@ -154,6 +125,11 @@ class VPNManager: ObservableObject {
                     self.connectionState = state
                 }
 
+                // A tunnel is starting or up: drop any lookup still running.
+                if state != .disconnected || isReconnecting {
+                    self.cancelNetworkLookup()
+                }
+
                 if state == .connected {
                     let savedStart = UserDefaults.standard.object(forKey: Self.connectedAtKey) as? Date
                     self.startTimer(restoreFrom: savedStart)
@@ -169,10 +145,8 @@ class VPNManager: ObservableObject {
                     self.stopTimer()
                     self.connectionDuration = 0
                     self.resetStats()
-                    Task {
-                        await self.fetchPublicIPOnDisconnect()
-                        await self.measureLatencies()
-                    }
+                    self.refreshNetworkInfo()
+                    Task { await self.measureLatencies() }
                 }
             }
             .store(in: &cancellables)
@@ -222,8 +196,17 @@ class VPNManager: ObservableObject {
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] isAuthenticated in
                 guard let self = self else { return }
+                // Nothing from this account's list may carry over to the next one.
+                if !isAuthenticated {
+                    self.availableServers = []
+                    self.recommendedServers = []
+                    self.favoriteServers = []
+                    self.recentServers = []
+                    self.lastAPIServers = []
+                    self.selectedServer = nil
+                }
                 self.serverCacheTimestamp = nil
                 Task { await self.loadServers() }
             }
@@ -237,12 +220,23 @@ class VPNManager: ObservableObject {
             }
             .store(in: &cancellables)
 
+        vpnService.$isKillSwitchActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                self?.isKillSwitchActive = active
+            }
+            .store(in: &cancellables)
+
         // Bind VPN errors
         vpnService.$error
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] error in
                 LogService.shared.logApp("[VPNManager] VPN error: \(error.localizedDescription)", level: .error)
+                // Same flag as a manual disconnect so auto-connect doesn't bring it back up.
+                if case .accessEnded = error {
+                    UserDefaults.standard.set(true, forKey: Self.userManuallyDisconnectedKey)
+                }
                 self?.errorMessage = error.localizedDescription
             }
             .store(in: &cancellables)
@@ -271,36 +265,19 @@ class VPNManager: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
+        let generation = ServerListCache.generation
         do {
             let apiServers: [APIServer] = try await APIClient.shared.request(
                 endpoint: .servers
             )
-
-            // Convert API servers to local Server model
-            var servers = apiServers.map { apiServer in
-                Server.from(apiServer: apiServer, isFavorite: ServerStorage.isFavorite(apiServer.id))
+            // Signed out while the request was in flight: this is the previous account's list.
+            guard generation == ServerListCache.generation else { return }
+            if KeychainService.shared.hasAuthToken {
+                ServerListCache.save(apiServers)
             }
 
-            // Apply cached latencies immediately so the UI is never blank
-            let cached = await LatencyService.shared.loadCache()
-            applyLatencies(cached, to: &servers)
-
-            lastAPIServers = apiServers
-            availableServers = servers
+            await showServers(apiServers)
             serverCacheTimestamp = Date()
-            updateServerFavoriteStates()
-            updateRecommendedServers()
-
-            // Also re-pick when the current selection is no longer offered (e.g. the account just
-            // changed and the new list is restricted to the organization's own servers).
-            if selectedServer == nil || !availableServers.contains(where: { $0.id == selectedServer?.id }) {
-                if let lastServerId = UserDefaults.standard.string(forKey: Self.lastConnectedServerKey),
-                   let lastServer = availableServers.first(where: { $0.id == lastServerId }) {
-                    selectedServer = lastServer
-                } else {
-                    selectedServer = availableServers.first
-                }
-            }
 
             LogService.shared.logApp("[VPNManager] Servers loaded from API (\(availableServers.count) servers)")
 
@@ -330,6 +307,45 @@ class VPNManager: ObservableObject {
             }
             LogService.shared.logApp("[VPNManager] Failed to load servers from API: \(error.localizedDescription)", level: .error)
             errorMessage = "Failed to load servers. Please check your connection."
+        }
+    }
+
+    /// Shows the list saved from the last successful load, before asking the network for a new one.
+    /// serverCacheTimestamp stays nil so it is refreshed straight away.
+    private func loadSavedServers() async {
+        guard KeychainService.shared.hasAuthToken, availableServers.isEmpty,
+              let saved = ServerListCache.load(), !saved.isEmpty else { return }
+        await showServers(saved)
+        LogService.shared.logApp("[VPNManager] Showing saved server list (\(availableServers.count) servers)")
+    }
+
+    private func showServers(_ apiServers: [APIServer]) async {
+        let generation = ServerListCache.generation
+
+        // Convert API servers to local Server model
+        var servers = apiServers.map { apiServer in
+            Server.from(apiServer: apiServer, isFavorite: ServerStorage.isFavorite(apiServer.id))
+        }
+
+        // Apply cached latencies immediately so the UI is never blank
+        let cached = await LatencyService.shared.loadCache()
+        guard generation == ServerListCache.generation else { return }
+        applyLatencies(cached, to: &servers)
+
+        lastAPIServers = apiServers
+        availableServers = servers
+        updateServerFavoriteStates()
+        updateRecommendedServers()
+
+        // Also re-pick when the current selection is no longer offered (e.g. the account just
+        // changed and the new list is restricted to the organization's own servers).
+        if selectedServer == nil || !availableServers.contains(where: { $0.id == selectedServer?.id }) {
+            if let lastServerId = UserDefaults.standard.string(forKey: Self.lastConnectedServerKey),
+               let lastServer = availableServers.first(where: { $0.id == lastServerId }) {
+                selectedServer = lastServer
+            } else {
+                selectedServer = availableServers.first
+            }
         }
     }
 
@@ -438,11 +454,17 @@ class VPNManager: ObservableObject {
             return
         }
         isConnectAttemptActive = true
+        cancelNetworkLookup()
 
         LogService.shared.logApp("[VPNManager] Connect requested: \(server.city ?? server.countryName) (\(server.id))")
 
         connectTask = Task {
-            defer { isConnectAttemptActive = false }
+            // An attempt that ends without a tunnel (paywall, maintenance) changes no state, so
+            // look again here. Does nothing if a tunnel is up or coming up.
+            defer {
+                isConnectAttemptActive = false
+                refreshNetworkInfo()
+            }
             do {
                 // Subscription check. The foreground refresh in MainTabView normally keeps this
                 // current, but if the user pays on the website and switches back fast enough to
@@ -676,35 +698,55 @@ class VPNManager: ObservableObject {
 
     // MARK: - Public IP
 
-    func fetchPublicIP() async {
-        publicIP = await ipService.getPublicIPSafe()
-    }
-
-    private func fetchGeoLocation() async {
-        currentLocation = await ipService.getGeoLocation()
-    }
-
-    /// Uses the exit IP the backend assigned in the /vpn/connect response rather than asking ipify
-    /// through the tunnel, so the exit IP never reaches a third party. No fallback lookup: if the
-    /// backend didn't return one, the UI shows "Unknown".
+    /// Uses the exit IP the backend assigned in the /vpn/connect response rather than looking it up
+    /// through the tunnel. No fallback lookup: if the backend didn't return one, the UI shows
+    /// "Unknown".
     private func fetchPublicIPOnConnect() async {
-        ipService.clearGeoCache()
         publicIP = vpnService.currentExitIP
         LogService.shared.logApp("[VPNManager] Connected - VPN IP \(publicIP == nil ? "unknown" : "assigned")")
     }
 
-    private func fetchPublicIPOnDisconnect() async {
+    private var networkInfoTask: Task<Void, Never>?
+
+    /// A lookup made while a tunnel is up or starting would report the exit address as the user's
+    /// own. Server switches pass through "disconnected" and so are excluded by name.
+    private var canLookUpNetworkInfo: Bool {
+        vpnService.isTunnelDown && !isSwitchingServer && !isConnectAttemptActive
+    }
+
+    /// Fetches the user's own address and city, if and only if no tunnel is up or coming up.
+    private func refreshNetworkInfo() {
+        guard connectionState == .disconnected, !isSwitchingServer, !isConnectAttemptActive else { return }
+
+        networkInfoTask?.cancel()
         isFetchingNetworkInfo = true
-        ipService.clearGeoCache()
-        await ipService.resetConnections()
-        let currentIP = await ipService.getPublicIPSafe()
-        publicIP = currentIP
-        if let ip = currentIP {
-            originalIP = ip
+        networkInfoTask = Task {
+            await vpnService.waitUntilLoaded()
+            var location: IPService.Location?
+            if !Task.isCancelled, canLookUpNetworkInfo {
+                await ipService.resetConnections()
+                if !Task.isCancelled, canLookUpNetworkInfo {
+                    location = await ipService.lookUp()
+                }
+            }
+            // Cancelled: whoever cancelled has already reset the loading state.
+            guard !Task.isCancelled else { return }
+            // Asked again, so an answer that raced with a new tunnel is thrown away.
+            if canLookUpNetworkInfo {
+                publicIP = location?.ip
+                currentLocation = location?.place
+                if let ip = location?.ip {
+                    originalIP = ip
+                }
+            }
+            isFetchingNetworkInfo = false
         }
-        currentLocation = await ipService.getGeoLocation()
+    }
+
+    private func cancelNetworkLookup() {
+        networkInfoTask?.cancel()
+        networkInfoTask = nil
         isFetchingNetworkInfo = false
-        LogService.shared.logApp("[VPNManager] Disconnected - original IP refreshed")
     }
 
     // MARK: - Timer Management
@@ -822,7 +864,10 @@ class VPNManager: ObservableObject {
         previousConnect?.cancel()
         connectTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isSwitchingServer = false }
+            defer {
+                self.isSwitchingServer = false
+                self.refreshNetworkInfo()
+            }
             let didDisconnect = await self.waitForDisconnected()
             // A cancelled connect may still be unwinding; let it finish so its in-flight flag is
             // cleared before the new connect starts.
@@ -891,5 +936,37 @@ class VPNManager: ObservableObject {
         timer?.invalidate()
         pathMonitor?.cancel()
         networkAutoConnectTask?.cancel()
+    }
+}
+
+/// The label, color, icon and explanation for a connection state.
+struct VPNStatusPresentation {
+    let text: String
+    let color: Color
+    let iconName: String
+    let detail: String?
+
+    init(state: ConnectionState, isHealthy: Bool, isKillSwitchActive: Bool) {
+        let gold = Color(red: 0.824, green: 0.710, blue: 0.047)
+        let orange = Color(red: 0.894, green: 0.494, blue: 0.133)
+
+        switch state {
+        case .connected where isHealthy:
+            (text, color, iconName, detail) = ("PROTECTED", .vpnGreen, "shield.fill", nil)
+        case .connected where isKillSwitchActive:
+            (text, color, iconName, detail) = ("PROTECTED (NO VPN)", .vpnYellow, "exclamationmark.shield.fill",
+                "Your internet is blocked until the VPN reconnects. Tap the button to disconnect and restore it.")
+        case .connected:
+            (text, color, iconName, detail) = ("CONNECTION ISSUE", orange, "exclamationmark.shield.fill",
+                "The VPN can't reach the server.")
+        case .connecting:
+            (text, color, iconName, detail) = ("CONNECTING...", gold, "shield.slash", nil)
+        case .disconnected:
+            (text, color, iconName, detail) = ("UNPROTECTED", .vpnRed, "shield.slash", nil)
+        case .disconnecting:
+            (text, color, iconName, detail) = ("DISCONNECTING...", gold, "shield.slash", nil)
+        case .reconnecting:
+            (text, color, iconName, detail) = ("RECONNECTING...", gold, "shield.slash", nil)
+        }
     }
 }

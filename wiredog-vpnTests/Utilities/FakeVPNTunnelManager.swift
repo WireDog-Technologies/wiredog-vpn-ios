@@ -41,6 +41,8 @@ final class FakeVPNTunnelManager: VPNTunnelManaging {
     var vpnConnection: VPNConnectionManaging { connection }
 
     var saveToPreferencesError: Error?
+    /// Test-only hook run inside saveToPreferences, where iOS can report a status change.
+    var onSaveToPreferences: (() async -> Void)?
     var loadFromPreferencesError: Error?
     private(set) var saveToPreferencesCallCount = 0
     private(set) var loadFromPreferencesCallCount = 0
@@ -48,6 +50,7 @@ final class FakeVPNTunnelManager: VPNTunnelManaging {
 
     func saveToPreferences() async throws {
         saveToPreferencesCallCount += 1
+        await onSaveToPreferences?()
         if let error = saveToPreferencesError { throw error }
     }
 

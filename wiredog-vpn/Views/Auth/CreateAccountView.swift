@@ -2,6 +2,8 @@ import SwiftUI
 
 struct CreateAccountView: View {
     @Environment(\.dismiss) var dismiss
+    // Tighter spacing where a folding iPhone is too short to show the whole screen.
+    @Environment(\.duoShortScreen) private var short
 
     var body: some View {
         ZStack {
@@ -14,16 +16,16 @@ struct CreateAccountView: View {
                     Image("WireDog Head Logo")
                         .resizable()
                         .scaledToFit()
-                        .frame(height: 100)
+                        .frame(height: short ? 72 : 100)
 
                     Image("WireDog Text Logo")
                         .resizable()
                         .scaledToFit()
-                        .frame(height: 60)
+                        .frame(height: short ? 44 : 60)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, 40)
-                .padding(.bottom, 32)
+                .padding(.top, short ? 20 : 40)
+                .padding(.bottom, short ? 16 : 32)
 
                 // Header Section
                 VStack(spacing: 8) {
@@ -37,12 +39,12 @@ struct CreateAccountView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+                .padding(.bottom, short ? 16 : 24)
 
                 // Account Options
                 VStack(spacing: 12) {
                     // Standard Account
-                    NavigationLink(destination: StandardAccountView()) {
+                    NavigationLink(destination: StandardAccountView().duoColumn()) {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 12) {
                                 VStack(alignment: .center, spacing: 0) {
@@ -81,7 +83,7 @@ struct CreateAccountView: View {
                     }
 
                     // Anonymous Account
-                    NavigationLink(destination: AnonymousAccountView()) {
+                    NavigationLink(destination: AnonymousAccountView().duoColumn()) {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 12) {
                                 VStack(alignment: .center, spacing: 0) {
@@ -120,7 +122,7 @@ struct CreateAccountView: View {
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+                .padding(.bottom, short ? 12 : 24)
 
                 // Info Section
                 VStack(alignment: .leading, spacing: 12) {
@@ -160,7 +162,7 @@ struct CreateAccountView: View {
                     .cornerRadius(8)
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 32)
+                .padding(.bottom, short ? 12 : 32)
 
                 // Sign in link
                 HStack(spacing: 4) {
@@ -175,9 +177,9 @@ struct CreateAccountView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.bottom, 20)
+                .padding(.bottom, short ? 8 : 20)
 
-                Spacer(minLength: 20)
+                Spacer(minLength: short ? 0 : 20)
             }
         }
         .navigationBarBackButtonHidden(true)

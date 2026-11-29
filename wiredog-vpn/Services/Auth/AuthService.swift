@@ -324,6 +324,7 @@ class AuthService: ObservableObject {
         }
 
         keychainService.deleteAuthToken()
+        ServerListCache.clear()
         currentUser = nil
         isAuthenticated = false
         #if os(iOS)
@@ -340,6 +341,7 @@ class AuthService: ObservableObject {
         try await apiClient.requestVoid(endpoint: .deleteAccount)
 
         keychainService.deleteAuthToken()
+        ServerListCache.clear()
         currentUser = nil
         isAuthenticated = false
         #if os(iOS)
@@ -576,6 +578,7 @@ class AuthService: ObservableObject {
 
     func handleUnauthorized() {
         keychainService.deleteAuthToken()
+        ServerListCache.clear()
         currentUser = nil
         isAuthenticated = false
         LogService.shared.logApp("Session expired — returning to login", level: .warning)
@@ -632,6 +635,7 @@ class AuthService: ObservableObject {
                 // Confirmed 401 — token is genuinely expired
                 LogService.shared.logApp("[Auth] Session expired (401 from server)", level: .warning)
                 keychainService.deleteAuthToken()
+                ServerListCache.clear()
                 isAuthenticated = false
             } else {
                 // Network error, timeout, server blip — keep the user logged in

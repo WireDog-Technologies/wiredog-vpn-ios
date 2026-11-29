@@ -20,9 +20,9 @@ struct wiredog_vpnApp: App {
                 } else {
                     switch appConfigService.updateAction {
                     case .maintenance:
-                        MaintenanceView()
+                        MaintenanceView().duoColumn()
                     case .forceUpdate(let message):
-                        ForceUpdateView(message: message)
+                        ForceUpdateView(message: message).duoColumn()
                     case .softUpdate(let message):
                         mainContent
                             .alert("Update Available", isPresented: $showSoftUpdate) {
@@ -40,6 +40,7 @@ struct wiredog_vpnApp: App {
                 }
             }
             .preferredColorScheme(.dark)
+            .background(DuoHingeObserver())
             .task {
                 await appConfigService.checkAppConfig()
                 BroadcastService.shared.start()
@@ -99,16 +100,17 @@ struct wiredog_vpnApp: App {
                 summary: appConfigService.legal?.summary,
                 onAccept: { acceptLegal(pending) }
             )
+            .duoColumn()
         } else if authService.isAuthenticated {
             // Business accounts can be gated before the app opens. Same order as the website's
             // dashboard: replace the temporary password first, then the org-required 2FA setup.
             if authService.currentUser?.mustChangePassword == true {
-                ForcedPasswordChangeView()
+                ForcedPasswordChangeView().duoColumn(scrolls: false)
             } else if let user = authService.currentUser, user.twoFactorRequiredByOrg, !user.totpEnabled {
-                TwoFactorSetupRequiredView()
+                TwoFactorSetupRequiredView().duoColumn()
             } else if let user = authService.currentUser, user.isRevoked {
                 // Staff removed this account's access; a plan or paywall can't fix that.
-                RevokedAccountView(reason: user.revokedReason)
+                RevokedAccountView(reason: user.revokedReason).duoColumn()
             } else {
                 MainTabView(vpnManager: vpnManager)
             }

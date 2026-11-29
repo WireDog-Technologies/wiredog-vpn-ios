@@ -5,6 +5,7 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        return .portrait
+        // Portrait everywhere except the unfolded inner display of a folding iPhone.
+        return DuoDevice.shared.supportedOrientations
     }
 }

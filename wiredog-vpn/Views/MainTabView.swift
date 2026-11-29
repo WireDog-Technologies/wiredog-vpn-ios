@@ -5,6 +5,8 @@ struct MainTabView: View {
     @ObservedObject var vpnManager: VPNManager
     @ObservedObject private var authService = AuthService.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedTab = 1
     @State private var showReportIssueFromReviewPrompt = false
     // Once per MainTabView lifetime (i.e. per launch or login), so dismissing the paywall
@@ -16,26 +18,38 @@ struct MainTabView: View {
             Color.vpnBackground
                 .ignoresSafeArea()
 
-            TabView(selection: $selectedTab) {
-                ServersView(vpnManager: vpnManager)
-                    .tabItem {
-                        Label("Servers", systemImage: "globe.americas.fill")
+            // The Duo's unfolded inner display merges Servers and Connect into one view; every
+            // other screen, including the folded outer display, keeps the three tabs.
+            GeometryReader { proxy in
+                if DuoLayout.isInnerDisplay(horizontal: horizontalSizeClass, vertical: verticalSizeClass) {
+                    if proxy.size.width > proxy.size.height {
+                        DuoLandscapeView(vpnManager: vpnManager)
+                    } else {
+                        DuoPortraitView(vpnManager: vpnManager)
                     }
-                    .tag(0)
+                } else {
+                    TabView(selection: $selectedTab) {
+                        ServersView(vpnManager: vpnManager)
+                            .tabItem {
+                                Label("Servers", systemImage: "globe.americas.fill")
+                            }
+                            .tag(0)
 
-                ConnectView(vpnManager: vpnManager)
-                    .tabItem {
-                        Label("Connect", systemImage: "power.circle.fill")
-                    }
-                    .tag(1)
+                        ConnectView(vpnManager: vpnManager)
+                            .tabItem {
+                                Label("Connect", systemImage: "power.circle.fill")
+                            }
+                            .tag(1)
 
-                SettingsView(vpnManager: vpnManager)
-                    .tabItem {
-                        Label("Settings", systemImage: "gear")
+                        SettingsView(vpnManager: vpnManager)
+                            .tabItem {
+                                Label("Settings", systemImage: "gear")
+                            }
+                            .tag(2)
                     }
-                    .tag(2)
+                    .tint(.vpnPrimary)
+                }
             }
-            .tint(.vpnPrimary)
         }
         .onAppear {
             configureTabBar()

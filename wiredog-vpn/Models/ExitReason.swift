@@ -8,10 +8,11 @@ struct ExitReason: Identifiable, Equatable {
 
     var id: String { key }
 
-    /// The only reason that carries typed text.
     static let otherKey = "other"
     static let tooExpensiveKey = "too_expensive"
     static let notReadyKey = "not_ready"
+    static let missingFeatureKey = "missing_feature"
+    static let serverLocationsKey = "server_locations"
 
     static let paywall: [ExitReason] = [
         ExitReason(key: "too_expensive", label: "Too expensive"),

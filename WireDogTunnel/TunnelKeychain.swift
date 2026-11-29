@@ -30,4 +30,27 @@ enum TunnelKeychain {
 
         return token
     }
+
+    /// True only when there is no token at all, as opposed to the keychain being unreadable.
+    static var isSignedOut: Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceIdentifier,
+            kSecAttrAccount as String: tokenKey
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecItemNotFound
+    }
+
+    /// Saves a renewed token from the backend, so a tunnel that outlives the login's lifetime with
+    /// the app never opened is not seen as signed out. Only updates the token the request was made
+    /// with: it never brings back a login the app has removed or replaced since.
+    static func replaceAuthToken(_ newToken: String, ifStillStored oldToken: String) {
+        guard getAuthToken() == oldToken, let data = newToken.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceIdentifier,
+            kSecAttrAccount as String: tokenKey
+        ]
+        SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    }
 }

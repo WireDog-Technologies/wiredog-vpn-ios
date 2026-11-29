@@ -62,6 +62,7 @@ struct VPNServiceTests {
         // left there by an earlier test would be "recovered" by this test's loadVPNManager() and
         // fire a stray /disconnect.
         UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: VPNService.sessionIdKey)
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: "vpn_extension_unreleased")
         if seedPendingDisconnectIds.isEmpty {
             UserDefaults.standard.removeObject(forKey: "vpn_pending_disconnect_ids")
         } else {
@@ -143,6 +144,25 @@ struct VPNServiceTests {
         #expect(disconnectRequests().count == 0)
         #expect(service.sessionId == "sess-1")
         #expect(tunnel.connection.startVPNTunnelCallCount == 1)
+    }
+
+    /// First install: saving the new VPN profile makes iOS report "disconnected" before the
+    /// tunnel has been started. That is not a drop, so the session must survive it.
+    @Test func connect_disconnectedStatusWhileSavingProfile_keepsSession() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-first")
+        tunnel.onSaveToPreferences = { @MainActor in
+            tunnel.connection.status = .disconnected
+            service.updateConnectionState()
+        }
+
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        await service.lastCleanupTask?.value
+
+        #expect(service.sessionId == "sess-first")
+        #expect(disconnectRequests().count == 0)
+        #expect(service.isReconnecting == false)
+        #expect(service.connectionState == .connecting)
+        service.cancelConnect()
     }
 
     // MARK: - b. Guard-clause failures never leak a call
@@ -328,6 +348,20 @@ struct VPNServiceTests {
 
         #expect(disconnectRequests().count == 2)
         #expect(!VPNService.pendingDisconnectIds().contains("sess-h"))
+    }
+
+    // The tunnel extension couldn't release a session itself and left its id in shared storage.
+    @Test func retryPendingDisconnects_releasesSessionsLeftByExtension() async throws {
+        let (service, _, _) = await makeService()
+        let shared = UserDefaults(suiteName: Config.appGroupIdentifier)
+        shared?.set(["sess-left"], forKey: "vpn_extension_unreleased")
+
+        service.retryPendingDisconnects()
+        await service.lastCleanupTask?.value
+
+        #expect(disconnectSessionIds() == ["sess-left"])
+        #expect(shared?.stringArray(forKey: "vpn_extension_unreleased") == nil)
+        #expect(!VPNService.pendingDisconnectIds().contains("sess-left"))
     }
 
     // MARK: - i. loadVPNManager() retries stale pending disconnects on launch

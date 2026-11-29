@@ -60,16 +60,21 @@ struct TwoFactorCodeView: View {
                             .font(.caption)
                             .foregroundColor(.vpnTextSecondary)
 
-                        TextField(
-                            "",
-                            text: $code,
-                            prompt: Text(useRecoveryCode ? "Recovery code" : "000000").foregroundColor(.vpnTextTertiary)
-                        )
-                        .textFieldStyle(VPNTextFieldStyle())
-                        .textContentType(useRecoveryCode ? nil : .oneTimeCode)
-                        .keyboardType(useRecoveryCode ? .asciiCapable : .numberPad)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                        Group {
+                            if useRecoveryCode {
+                                TextField(
+                                    "",
+                                    text: $code,
+                                    prompt: Text("Recovery code").foregroundColor(.vpnTextTertiary)
+                                )
+                                .textFieldStyle(VPNTextFieldStyle())
+                                .keyboardType(.asciiCapable)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                            } else {
+                                SixDigitCodeField(code: $code, length: codeLength)
+                            }
+                        }
                         .onChange(of: code) { newValue in
                             let sanitized = sanitize(newValue)
                             if sanitized != newValue { code = sanitized }
@@ -141,6 +146,60 @@ struct TwoFactorCodeView: View {
                 code = ""
             }
         }
+    }
+}
+
+/// Six boxes drawn from one real text field laid over them. Keeping a single field is what lets the
+/// keyboard's code autofill and paste fill all six at once, which six separate fields cannot do.
+private struct SixDigitCodeField: View {
+    @Binding var code: String
+    let length: Int
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 8) {
+                ForEach(0..<length, id: \.self) { index in
+                    Text(digit(at: index))
+                        .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.vpnTextPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 56)
+                        .background(Color.vpnCardBackground)
+                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isActive(index) ? Color.vpnPrimary : Color.vpnBorderColor,
+                                        lineWidth: isActive(index) ? 2 : 1)
+                        )
+                }
+            }
+            .accessibilityHidden(true)
+
+            // Its own text and cursor are invisible, but it stays on top to take taps and paste.
+            TextField("", text: $code)
+                .textContentType(.oneTimeCode)
+                .keyboardType(.numberPad)
+                .focused($isFocused)
+                .foregroundColor(.clear)
+                .accentColor(.clear)
+                .frame(height: 56)
+                .contentShape(Rectangle())
+                .accessibilityLabel("Authentication code")
+        }
+        .onAppear {
+            // Focus set during the push transition is dropped, so wait for it to finish.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { isFocused = true }
+        }
+    }
+
+    private func digit(at index: Int) -> String {
+        guard index < code.count else { return "" }
+        return String(code[code.index(code.startIndex, offsetBy: index)])
+    }
+
+    private func isActive(_ index: Int) -> Bool {
+        isFocused && index == min(code.count, length - 1)
     }
 }
 

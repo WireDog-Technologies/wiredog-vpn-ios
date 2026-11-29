@@ -9,6 +9,18 @@ struct ChangeLogEntry: Identifiable {
 
 private let changeLog: [ChangeLogEntry] = [
     ChangeLogEntry(
+        version: "1.8.2",
+        date: "November 2026",
+        changes: [
+            "Added iPhone Duo support.",
+            "WireDog's own servers provide location and IP address lookups instead of previously using a third party.",
+            "Small UI tweaks.",
+            "Added the ability to delete your app and service logs from the Logs screen.",
+            "The VPN private key is no longer saved in the device's VPN profile.",
+            "Small bug fixes.",
+        ]
+    ),
+    ChangeLogEntry(
         version: "1.8.1",
         date: "October 2026",
         changes: [

@@ -12,12 +12,11 @@ import SwiftUI
 /// continue.
 struct DeleteAccountFlowView: View {
     let profile: UserProfile?
-    /// Called with the chosen reason key and typed text when the user chooses to continue.
-    let onContinue: (_ reason: String?, _ otherText: String) -> Void
+    /// Called with the survey answer, which may have no reason, when the user chooses to continue.
+    let onContinue: (_ answer: ExitAnswer) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selected: String?
-    @State private var otherText = ""
+    @State private var answer = ExitAnswer()
     @State private var appleRenews = false
 
     private var hasPlan: Bool {
@@ -29,6 +28,12 @@ struct DeleteAccountFlowView: View {
         let today = Calendar.current.startOfDay(for: Date())
         let endDay = Calendar.current.startOfDay(for: end)
         return max(Calendar.current.dateComponents([.day], from: today, to: endDay).day ?? 0, 0)
+    }
+
+    // The survey is optional, but a reason that asks for detail needs it. Tapping the reason
+    // again clears it, so this never traps anyone who only wants to delete.
+    private var needsDetail: Bool {
+        answer.reason != nil && !answer.isComplete
     }
 
     private var cardRenews: Bool {
@@ -54,8 +59,7 @@ struct DeleteAccountFlowView: View {
                                 .foregroundColor(.vpnTextPrimary)
                             ExitReasonPicker(
                                 reasons: ExitReason.deletion,
-                                selected: $selected,
-                                otherText: $otherText
+                                answer: $answer
                             )
                         }
                     }
@@ -64,9 +68,15 @@ struct DeleteAccountFlowView: View {
                 }
 
                 VStack(spacing: 12) {
+                    if needsDetail {
+                        Text("Add the details, or tap the reason again to clear it.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.vpnTextSecondary)
+                    }
+
                     Button {
                         dismiss()
-                        onContinue(selected, otherText)
+                        onContinue(answer)
                     } label: {
                         Text("Continue with deleting my account")
                             .font(.system(size: 16, weight: .semibold))
@@ -75,6 +85,8 @@ struct DeleteAccountFlowView: View {
                             .frame(height: 50)
                             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.vpnRed.opacity(0.5), lineWidth: 1))
                     }
+                    .disabled(needsDetail)
+                    .opacity(needsDetail ? 0.4 : 1)
 
                     Button { dismiss() } label: {
                         Text("Keep my account")
