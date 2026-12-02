@@ -83,6 +83,16 @@ class AuthService: ObservableObject {
     private let keychainService: KeychainServiceProtocol
     private let apiClient: APIClient
 
+    /// Run before a sign-out the user asked for, while the token still works.
+    var willSignOut: (() async -> Void)?
+    /// Run when the backend stops accepting the login.
+    var sessionDidExpire: (() -> Void)?
+
+    private static let lastAccountIdKey = "last_account_id"
+    /// The account last signed in on this device, kept after a login expires so that a VPN session
+    /// release it still owes is never sent by a different account. Stays on the device.
+    var lastAccountId: Int? { UserDefaults.standard.object(forKey: Self.lastAccountIdKey) as? Int }
+
     init(
         keychainService: KeychainServiceProtocol = KeychainService.shared,
         apiClient: APIClient = .shared,
@@ -316,6 +326,8 @@ class AuthService: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
+        await willSignOut?()
+
         // Attempt server logout (ignore errors)
         do {
             try await apiClient.requestVoid(endpoint: .logout)
@@ -340,6 +352,8 @@ class AuthService: ObservableObject {
 
         try await apiClient.requestVoid(endpoint: .deleteAccount)
 
+        sessionDidExpire?()
+        UserDefaults.standard.removeObject(forKey: Self.lastAccountIdKey)
         keychainService.deleteAuthToken()
         ServerListCache.clear()
         currentUser = nil
@@ -358,6 +372,7 @@ class AuthService: ObservableObject {
 
         let profile: UserProfile = try await apiClient.request(endpoint: .me)
         currentUser = profile
+        UserDefaults.standard.set(profile.id, forKey: Self.lastAccountIdKey)
     }
 
     // MARK: - Account Registration
@@ -577,6 +592,7 @@ class AuthService: ObservableObject {
     // MARK: - Session Expiry
 
     func handleUnauthorized() {
+        sessionDidExpire?()
         keychainService.deleteAuthToken()
         ServerListCache.clear()
         currentUser = nil
@@ -634,6 +650,7 @@ class AuthService: ObservableObject {
             if case .unauthorized = apiError {
                 // Confirmed 401 — token is genuinely expired
                 LogService.shared.logApp("[Auth] Session expired (401 from server)", level: .warning)
+                sessionDidExpire?()
                 keychainService.deleteAuthToken()
                 ServerListCache.clear()
                 isAuthenticated = false

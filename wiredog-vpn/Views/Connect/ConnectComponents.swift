@@ -92,6 +92,29 @@ struct PowerButton: View {
     }
 }
 
+// The way out when the kill switch is blocking and no tunnel is up. Needs no network.
+struct TurnOffBlockingButton: View {
+    @ObservedObject var vpnManager: VPNManager
+
+    var body: some View {
+        if vpnManager.isTrafficBlocked {
+            Button(action: { vpnManager.turnOffBlocking() }) {
+                Text("Turn off blocking")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.vpnTextPrimary)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(Color.vpnCardBackground)
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.vpnBorderColor, lineWidth: 1)
+                    )
+            }
+        }
+    }
+}
+
 // Every sheet and alert the Connect screen can raise. Applied by each layout that shows
 // connect controls so the paywall, announcements and error handling behave the same everywhere.
 private struct ConnectSheetsModifier: ViewModifier {

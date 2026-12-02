@@ -140,6 +140,8 @@ struct ConnectView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 32)
                         }
+
+                        TurnOffBlockingButton(vpnManager: vpnManager)
                     }
                 }
 

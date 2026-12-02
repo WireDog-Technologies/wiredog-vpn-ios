@@ -11,6 +11,8 @@ class VPNServiceMockURLProtocol: URLProtocol {
     nonisolated(unsafe) static var mockResponse: URLResponse?
     nonisolated(unsafe) static var mockError: Error?
     nonisolated(unsafe) static var capturedRequests: [URLRequest] = []
+    /// Statuses handed to the next /vpn/connect requests, one each, before the usual response.
+    nonisolated(unsafe) static var connectFailures: [(status: Int, body: Data)] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -20,6 +22,15 @@ class VPNServiceMockURLProtocol: URLProtocol {
 
         if let error = Self.mockError {
             client?.urlProtocol(self, didFailWithError: error)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+
+        if request.url?.path.hasSuffix("/vpn/connect") == true, !Self.connectFailures.isEmpty {
+            let failure = Self.connectFailures.removeFirst()
+            let response = HTTPURLResponse(url: request.url!, statusCode: failure.status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: failure.body)
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -45,6 +56,7 @@ class VPNServiceMockURLProtocol: URLProtocol {
         mockResponse = nil
         mockError = nil
         capturedRequests = []
+        connectFailures = []
     }
 
     static func configure(

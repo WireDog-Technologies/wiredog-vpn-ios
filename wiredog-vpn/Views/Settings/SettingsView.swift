@@ -7,6 +7,9 @@ struct SettingsView: View {
     @State private var showChangeLog = false
     @State private var showReportIssue = false
     @State private var showReconnectWarning = false
+    // For the kill switch and what it covers there is no "Later": the switch must not show a
+    // protection that isn't applied.
+    @State private var showKillSwitchReconnect = false
     // The in-app switch for local reminders; iOS notification permission is separate.
     @State private var remindersOn = ReminderService.shared.isEnabled
 
@@ -160,11 +163,18 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isKillSwitchEnabled)
+                                    // Not while a connection is being made with the old value.
+                                    .disabled(vpnManager.connectionState != .connected && vpnManager.connectionState != .disconnected)
                                     .tint(.vpnGreen)
                                     .labelsHidden()
-                                    .onChange(of: vpnManager.settings.isKillSwitchEnabled) { _ in
+                                    .onChange(of: vpnManager.settings.isKillSwitchEnabled) { enabled in
                                         if vpnManager.connectionState == .connected {
-                                            showReconnectWarning = true
+                                            // Equal after a cancel put it back.
+                                            if enabled != vpnManager.isKillSwitchActive {
+                                                showKillSwitchReconnect = true
+                                            }
+                                        } else if !enabled {
+                                            vpnManager.turnOffBlocking()
                                         }
                                     }
                             }
@@ -256,9 +266,12 @@ struct SettingsView: View {
                                 Toggle("", isOn: $vpnManager.settings.isLANAccessEnabled)
                                     .tint(.vpnGreen)
                                     .labelsHidden()
-                                    .onChange(of: vpnManager.settings.isLANAccessEnabled) { _ in
-                                        if vpnManager.connectionState == .connected {
+                                    .onChange(of: vpnManager.settings.isLANAccessEnabled) { allowed in
+                                        guard vpnManager.connectionState == .connected else { return }
+                                        if !vpnManager.isKillSwitchActive {
                                             showReconnectWarning = true
+                                        } else if allowed != vpnManager.isLANAccessApplied {
+                                            showKillSwitchReconnect = true
                                         }
                                     }
                             }
@@ -512,15 +525,23 @@ struct SettingsView: View {
         .sheet(isPresented: $showReportIssue) {
             ReportIssueView(vpnManager: vpnManager)
         }
+        .alert("Reconnect Required", isPresented: $showKillSwitchReconnect) {
+            Button("Cancel", role: .cancel) {
+                if vpnManager.isKillSwitchActive {
+                    vpnManager.settings.isLANAccessEnabled = vpnManager.isLANAccessApplied
+                }
+                vpnManager.settings.isKillSwitchEnabled = vpnManager.isKillSwitchActive
+            }
+            Button("Reconnect Now") {
+                vpnManager.reconnectForSettingsChange()
+            }
+        } message: {
+            Text("The VPN has to reconnect to apply this change.")
+        }
         .alert("Reconnect Required", isPresented: $showReconnectWarning) {
             Button("Later", role: .cancel) {}
             Button("Reconnect Now") {
-                if let server = vpnManager.selectedServer {
-                    vpnManager.disconnect()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        vpnManager.connect(to: server)
-                    }
-                }
+                vpnManager.reconnectForSettingsChange()
             }
         } message: {
             Text("Reconnect for changes to take effect.")

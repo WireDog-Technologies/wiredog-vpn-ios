@@ -75,6 +75,10 @@ final class SimulatedVPNConnection: VPNConnectionManaging {
         }
     }
 
+    func updateTunnelConfiguration(_ wgConfig: String, sessionId: String) async -> Bool {
+        status == .connected
+    }
+
     /// Plausible, ever-growing traffic numbers so the stats UI has something to show.
     func nextStatistics() -> TunnelStatistics {
         bytesReceived += UInt64.random(in: 20_000...400_000)

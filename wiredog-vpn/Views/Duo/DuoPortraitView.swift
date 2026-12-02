@@ -167,6 +167,8 @@ struct DuoPortraitView: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                TurnOffBlockingButton(vpnManager: vpnManager)
             }
             .padding(.horizontal, 12)
 

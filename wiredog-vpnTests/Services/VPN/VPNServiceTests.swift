@@ -63,6 +63,11 @@ struct VPNServiceTests {
         // fire a stray /disconnect.
         UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: VPNService.sessionIdKey)
         UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: "vpn_extension_unreleased")
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: "vpn_user_stopped")
+        UserDefaults.standard.removeObject(forKey: "last_account_id")
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: "vpn_start_error")
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: "vpn_applied_session")
+        UserDefaults.standard.removeObject(forKey: "vpn_pending_disconnect_accounts")
         if seedPendingDisconnectIds.isEmpty {
             UserDefaults.standard.removeObject(forKey: "vpn_pending_disconnect_ids")
         } else {
@@ -162,7 +167,8 @@ struct VPNServiceTests {
         #expect(disconnectRequests().count == 0)
         #expect(service.isReconnecting == false)
         #expect(service.connectionState == .connecting)
-        service.cancelConnect()
+        await service.disconnect()
+        await service.lastCleanupTask?.value
     }
 
     // MARK: - b. Guard-clause failures never leak a call
@@ -239,19 +245,16 @@ struct VPNServiceTests {
         #expect(service.sessionId == nil)
     }
 
-    // MARK: - d. Drop before stability threshold -> cleanup fires before reconnect
+    // MARK: - d. Drop with the session still saved -> released before reconnecting
 
-    @Test func updateConnectionState_dropsBeforeStability_disconnectFiresBeforeReconnect() async throws {
+    @Test func updateConnectionState_dropWithSessionStillSaved_releasesIt() async throws {
         let (service, tunnel, _) = await makeService(connectSessionId: "sess-d")
-        service.minimumStableConnectionDuration = 10 // never reached in this test
 
         try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
 
         tunnel.connection.status = .connected
         service.updateConnectionState()
         #expect(service.connectionState == .connected)
-
-        try? await Task.sleep(nanoseconds: 20_000_000) // 20ms, well under the 10s threshold
 
         tunnel.connection.status = .disconnected
         service.updateConnectionState()
@@ -266,18 +269,18 @@ struct VPNServiceTests {
         service.cancelConnect()
     }
 
-    // MARK: - e. Drop after stability threshold -> no extra cleanup
+    // MARK: - e. Drop after the extension released the session -> no second release
 
-    @Test func updateConnectionState_dropsAfterStability_noExtraDisconnect() async throws {
+    @Test func updateConnectionState_dropAfterExtensionReleased_noSecondDisconnect() async throws {
         let (service, tunnel, _) = await makeService(connectSessionId: "sess-e")
-        service.minimumStableConnectionDuration = 0.05 // 50ms
 
         try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
 
         tunnel.connection.status = .connected
         service.updateConnectionState()
 
-        try? await Task.sleep(nanoseconds: 150_000_000) // 150ms, past the 50ms threshold
+        // The extension released it on the way down and removed the saved id.
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.removeObject(forKey: VPNService.sessionIdKey)
 
         tunnel.connection.status = .disconnected
         service.updateConnectionState()
@@ -289,6 +292,8 @@ struct VPNServiceTests {
         // Give any (incorrect) cleanup Task a chance to run before asserting its absence.
         try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(disconnectSessionIds().isEmpty)
+        service.cancelConnect()
+        await service.lastCleanupTask?.value
     }
 
     // MARK: - f. Reconnect exhaustion -> final cleanup, state cleared
@@ -432,7 +437,6 @@ struct VPNServiceTests {
 
     @Test func cancelConnect_duringReconnectBackoff_stopsRetrying() async throws {
         let (service, tunnel, _) = await makeService(connectSessionId: "sess-cancel-2")
-        service.minimumStableConnectionDuration = 10 // never reached in this test
 
         try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
 
@@ -440,7 +444,7 @@ struct VPNServiceTests {
         service.updateConnectionState()
 
         tunnel.connection.status = .disconnected
-        service.updateConnectionState() // cleanup fires (unstable) + attemptReconnect() schedules a retry
+        service.updateConnectionState() // releases the session + attemptReconnect() schedules a retry
         #expect(service.isReconnecting == true)
 
         let connectCallsBeforeCancel = connectRequests().count
@@ -452,6 +456,232 @@ struct VPNServiceTests {
         // Give a (wrongly) still-scheduled retry a chance to fire before asserting its absence.
         try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(connectRequests().count == connectCallsBeforeCancel)
+    }
+
+    // MARK: - n. The extension started a newer session -> disconnect releases that one
+
+    @Test func disconnect_releasesSessionTheExtensionStarted() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-old")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.set("sess-ext", forKey: VPNService.sessionIdKey)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+
+        await service.disconnect()
+        await service.lastCleanupTask?.value
+
+        #expect(disconnectSessionIds() == ["sess-ext"])
+    }
+
+    // MARK: - o. Cancel while blocked and reconnecting -> kill switch lifted
+
+    @Test func cancelConnect_duringReconnect_liftsKillSwitch() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-o")
+        service.reconnectBaseDelay = 5
+        service.reconnectMaxDelay = 5
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: true)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        tunnel.connection.status = .disconnected
+        service.updateConnectionState()
+        #expect(service.isReconnecting == true)
+
+        service.cancelConnect()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await service.lastCleanupTask?.value
+
+        #expect(tunnel.isOnDemandEnabled == false)
+        #expect(service.isProfileBlocking == false)
+        #expect(disconnectSessionIds() == ["sess-o"])
+    }
+
+    // MARK: - p. Disconnect while blocked with no tunnel -> kill switch lifted
+
+    @Test func disconnect_whileBlockedWithNoTunnel_liftsKillSwitch() async throws {
+        let (service, tunnel, _) = await makeService()
+        tunnel.isOnDemandEnabled = true
+
+        await service.disconnect()
+
+        #expect(tunnel.isOnDemandEnabled == false)
+    }
+
+    // MARK: - q. A release owed by one account is not sent by another
+
+    @Test func retryPendingDisconnects_skipsAnotherAccountsSession() async throws {
+        let (service, _, _) = await makeService()
+        UserDefaults.standard.set(["sess-other"], forKey: "vpn_pending_disconnect_ids")
+        UserDefaults.standard.set(["sess-other": -1], forKey: "vpn_pending_disconnect_accounts")
+
+        service.retryPendingDisconnects()
+        await service.lastCleanupTask?.value
+
+        #expect(disconnectRequests().isEmpty)
+        #expect(VPNService.pendingDisconnectIds().contains("sess-other"))
+        UserDefaults.standard.removeObject(forKey: "vpn_pending_disconnect_ids")
+        UserDefaults.standard.removeObject(forKey: "vpn_pending_disconnect_accounts")
+    }
+
+    // MARK: - r. Switching inside the tunnel releases the old session and never stops the tunnel
+
+    @Test func switchInsideTunnel_keepsTunnelAndReleasesOldSession() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-first-server")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        VPNServiceMockURLProtocol.configure(data: connectResponseJSON(sessionId: "sess-second-server"))
+
+        try await service.switchInsideTunnel(serverId: "us-west-1", gatewayId: nil, ipv6Enabled: true, blockAdsEnabled: true, blockMalwareEnabled: true)
+        await service.lastCleanupTask?.value
+
+        #expect(tunnel.connection.stopVPNTunnelCallCount == 0)
+        #expect(tunnel.connection.updatedConfigurations.count == 1)
+        #expect(service.sessionId == "sess-second-server")
+        #expect(disconnectSessionIds() == ["sess-first-server"])
+    }
+
+    @Test func switchInsideTunnel_rejectedConfig_keepsOldSession() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-keep")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        tunnel.connection.acceptsNewConfiguration = false
+        VPNServiceMockURLProtocol.configure(data: connectResponseJSON(sessionId: "sess-rejected"))
+
+        await #expect(throws: VPNError.self) {
+            try await service.switchInsideTunnel(serverId: "us-west-1", gatewayId: nil, ipv6Enabled: true, blockAdsEnabled: true, blockMalwareEnabled: true)
+        }
+        await service.lastCleanupTask?.value
+
+        #expect(service.sessionId == "sess-keep")
+        #expect(disconnectSessionIds() == ["sess-rejected"])
+    }
+
+    // MARK: - s. At the device limit, a switch is retried once, flagged as a switch
+
+    @Test func switchInsideTunnel_atDeviceLimit_retriesAsSwitch() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-s")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        VPNServiceMockURLProtocol.configure(data: connectResponseJSON(sessionId: "sess-s2"))
+        let limit = #"{"error": "Connection limit exceeded. Maximum 5 concurrent connections."}"#.data(using: .utf8)!
+        VPNServiceMockURLProtocol.connectFailures = [(status: 429, body: limit)]
+
+        try await service.switchInsideTunnel(serverId: "us-west-1", gatewayId: nil, ipv6Enabled: true, blockAdsEnabled: true, blockMalwareEnabled: true)
+        await service.lastCleanupTask?.value
+
+        // The first connect, the refused switch, then the flagged retry.
+        let flags = connectRequests().map { request -> Bool in
+            guard let body = bodyData(from: request),
+                  let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+            return json["isSwitch"] as? Bool ?? false
+        }
+        #expect(flags == [false, false, true])
+        #expect(service.sessionId == "sess-s2")
+        #expect(disconnectSessionIds() == ["sess-s"])
+    }
+
+    // MARK: - t. Signing out ends the VPN and releases the session
+
+    @Test func disconnectForSignOut_releasesSessionAndLiftsKillSwitch() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-t")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: true)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+
+        await service.disconnectForSignOut()
+
+        #expect(disconnectSessionIds() == ["sess-t"])
+        #expect(tunnel.isOnDemandEnabled == false)
+        #expect(tunnel.connection.stopVPNTunnelCallCount == 1)
+    }
+
+    // MARK: - u. A start the backend refused is reported, not retried
+
+    @Test func blockedStartRefused_showsReasonAndStopsRetrying() async throws {
+        let (service, tunnel, _) = await makeService()
+        tunnel.isOnDemandEnabled = true
+        try await service.startBlockedTunnel(serverId: "us-east-1", gatewayId: nil, lanAccessEnabled: nil, userRequested: true)
+
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.set("Device limit", forKey: "vpn_start_error")
+        tunnel.connection.status = .disconnected
+        service.updateConnectionState()
+
+        #expect(service.isReconnecting == false)
+        if case .refused(let reason) = service.error {
+            #expect(reason == "Device limit")
+        } else {
+            Issue.record("Expected .refused, got \(String(describing: service.error))")
+        }
+        await service.disconnect()
+    }
+
+    // MARK: - v. A switch whose reply is lost still counts if the extension recorded it
+
+    @Test func switchInsideTunnel_replyLostButApplied_keepsNewSession() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-v")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        tunnel.connection.acceptsNewConfiguration = false
+        UserDefaults(suiteName: Config.appGroupIdentifier)?.set("sess-v2", forKey: "vpn_applied_session")
+        VPNServiceMockURLProtocol.configure(data: connectResponseJSON(sessionId: "sess-v2"))
+
+        try await service.switchInsideTunnel(serverId: "us-west-1", gatewayId: nil, ipv6Enabled: true, blockAdsEnabled: true, blockMalwareEnabled: true)
+        await service.lastCleanupTask?.value
+
+        #expect(service.sessionId == "sess-v2")
+        #expect(disconnectSessionIds() == ["sess-v"])
+    }
+
+    // MARK: - w. Turning off during a held restart is not undone by the restart
+
+    @Test func restartKeepingBlock_turnedOffWhileWaiting_staysOff() async throws {
+        let (service, tunnel, _) = await makeService()
+        tunnel.isOnDemandEnabled = true
+        tunnel.connection.status = .connected // still stopping, so the restart waits
+
+        let restart = Task {
+            try await service.restartKeepingBlock(serverId: "us-west-1", gatewayId: nil, lanAccessEnabled: true)
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        await service.disconnect()
+        tunnel.connection.status = .disconnected
+
+        await #expect(throws: VPNError.self) {
+            try await restart.value
+        }
+        #expect(tunnel.connection.startedWithoutOptionsCount == 0)
+        #expect(tunnel.isOnDemandEnabled == false)
+    }
+
+    // MARK: - x. A drop during a switch still reconnects afterwards
+
+    @Test func dropDuringSwitch_reconnectIsScheduledAgain() async throws {
+        let (service, tunnel, _) = await makeService(connectSessionId: "sess-x")
+        try await service.connect(serverId: "us-east-1", killSwitchEnabled: false)
+        tunnel.connection.status = .connected
+        service.updateConnectionState()
+        service.reconnectBaseDelay = 0.02
+        service.reconnectMaxDelay = 0.02
+        tunnel.connection.acceptsNewConfiguration = false
+        tunnel.connection.onUpdateConfiguration = {
+            tunnel.connection.status = .disconnected
+            service.updateConnectionState()
+            // Long enough for a reconnect attempt to be turned away while the switch is running.
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+
+        await #expect(throws: VPNError.self) {
+            try await service.switchInsideTunnel(serverId: "us-west-1", gatewayId: nil, ipv6Enabled: true, blockAdsEnabled: true, blockMalwareEnabled: true)
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        // The first connect, the switch, then at least one reconnect.
+        #expect(connectRequests().count >= 3)
+        service.cancelConnect()
+        await service.lastCleanupTask?.value
     }
 
     // MARK: - m. Reconnect against a system VPN slot another app owns must not loop

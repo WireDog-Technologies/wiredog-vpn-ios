@@ -14,7 +14,22 @@ final class FakeVPNConnection: VPNConnectionManaging {
     /// until after this call returns.
     var onStartVPNTunnel: (() -> Void)?
 
+    /// What the running tunnel answers when handed a new config.
+    var acceptsNewConfiguration = true
+    private(set) var updatedConfigurations: [String] = []
+    /// Test-only hook run while a new config is being applied.
+    var onUpdateConfiguration: (@MainActor () async -> Void)?
+
+    func updateTunnelConfiguration(_ wgConfig: String, sessionId: String) async -> Bool {
+        updatedConfigurations.append(wgConfig)
+        await onUpdateConfiguration?()
+        return acceptsNewConfiguration
+    }
+
+    private(set) var startedWithoutOptionsCount = 0
+
     func startVPNTunnel(options: [String: NSObject]?) throws {
+        if options == nil { startedWithoutOptionsCount += 1 }
         startVPNTunnelCallCount += 1
         onStartVPNTunnel?()
         if let error = startVPNTunnelError {

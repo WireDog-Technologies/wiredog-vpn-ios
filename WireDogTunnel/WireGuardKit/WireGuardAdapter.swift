@@ -20,6 +20,9 @@ public enum WireGuardAdapterError: Error {
 
     /// Failure to start WireGuard backend.
     case startWireGuardBackend(Int32)
+
+    /// The running backend rejected a new configuration.
+    case setConfiguration(Int64)
 }
 
 /// Enum representing internal state of the `WireGuardAdapter`
@@ -266,11 +269,16 @@ public class WireGuardAdapter {
                 try self.setNetworkSettings(settingsGenerator.generateNetworkSettings())
 
                 switch self.state {
-                case .started(let handle, _):
+                case .started(let handle, let previousGenerator):
                     let (wgConfig, resolutionResults) = settingsGenerator.uapiConfiguration()
                     self.logEndpointResolutionResults(resolutionResults)
 
-                    wgSetConfig(handle, wgConfig)
+                    let result = wgSetConfig(handle, wgConfig)
+                    if result < 0 {
+                        // Put the old addresses and routes back to match the old configuration.
+                        try? self.setNetworkSettings(previousGenerator.generateNetworkSettings())
+                        throw WireGuardAdapterError.setConfiguration(result)
+                    }
                     #if os(iOS) || os(tvOS)
                     wgDisableSomeRoamingForBrokenMobileSemantics(handle)
                     #endif

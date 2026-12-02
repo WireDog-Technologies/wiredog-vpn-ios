@@ -7,6 +7,7 @@ import SwiftUI
 struct TVSettingsView: View {
     @ObservedObject var vpnManager: VPNManager
     @ObservedObject private var authService = AuthService.shared
+    @State private var showSignOutBlocked = false
 
     var body: some View {
         ScrollView {
@@ -23,6 +24,11 @@ struct TVSettingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.vpnBackground)
+        .alert("Disconnect Required", isPresented: $showSignOutBlocked) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Please disconnect the VPN before signing out.")
+        }
     }
 
     // MARK: - Sections
@@ -48,7 +54,13 @@ struct TVSettingsView: View {
                 divider()
             }
 
-            Button(action: { Task { await authService.logout() } }) {
+            Button(action: {
+                if vpnManager.connectionState == .disconnected {
+                    Task { await authService.logout() }
+                } else {
+                    showSignOutBlocked = true
+                }
+            }) {
                 Text("Sign Out")
                     .font(.body.weight(.semibold))
                     .foregroundColor(.vpnRed)

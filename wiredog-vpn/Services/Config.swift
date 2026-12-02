@@ -64,6 +64,9 @@ enum Config {
     static let apiResourceTimeout: TimeInterval = 60
     static let vpnConnectionTimeout: TimeInterval = 30
 
+    // Change servers by reconfiguring the running tunnel. false = stop it and start again.
+    static let switchInsideTunnel = true
+
     // Statistics polling interval
     static let statisticsPollingInterval: TimeInterval = 2.0
 }

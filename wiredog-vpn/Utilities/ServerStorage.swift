@@ -27,6 +27,35 @@ class ServerStorage {
         }
     }
 
+    /// The server the last connect used, which a start without the app reconnects to.
+    static var lastConnectedServer: (serverId: String, gatewayId: Int?)? {
+        guard let serverId = userDefaults.string(forKey: lastConnectedServerKey) else { return nil }
+        let gatewayId = userDefaults.integer(forKey: lastConnectedGatewayKey)
+        return (serverId, gatewayId > 0 ? gatewayId : nil)
+    }
+
+    /// Tunnel toggles shared with the extension, which reads the same key names (TunnelStorage).
+    struct TunnelOptions {
+        var ipv6Enabled = true
+        var blockAds = true
+        var blockMalware = true
+    }
+
+    static var tunnelOptions: TunnelOptions {
+        func read(_ key: String) -> Bool { userDefaults.object(forKey: key) as? Bool ?? true }
+        return TunnelOptions(
+            ipv6Enabled: read("tunnelIPv6Enabled"),
+            blockAds: read("tunnelBlockAds"),
+            blockMalware: read("tunnelBlockMalware")
+        )
+    }
+
+    static func saveTunnelOptions(_ options: TunnelOptions) {
+        userDefaults.set(options.ipv6Enabled, forKey: "tunnelIPv6Enabled")
+        userDefaults.set(options.blockAds, forKey: "tunnelBlockAds")
+        userDefaults.set(options.blockMalware, forKey: "tunnelBlockMalware")
+    }
+
     static func addRecentServer(_ serverId: String) {
         var recentIds = getRecentServerIds()
 

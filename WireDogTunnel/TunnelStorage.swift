@@ -10,6 +10,10 @@ import Foundation
 ///   - "vpn_exit_ip" ↔ VPNService.exitIPKey ([sessionId: exitIp])
 ///   - "vpn_access_ended" ↔ VPNService.accessEndedKey
 ///   - "vpn_extension_unreleased" ↔ VPNService.extensionUnreleasedKey
+///   - "vpn_user_stopped" ↔ VPNService.userStoppedKey
+///   - "vpn_start_error" ↔ VPNService.startErrorKey
+///   - "vpn_applied_session" ↔ VPNService.appliedSessionKey
+///   - "tunnelIPv6Enabled" / "tunnelBlockAds" / "tunnelBlockMalware" ↔ ServerStorage.TunnelOptions
 enum TunnelStorage {
     private static let lastConnectedServerKey = "lastConnectedServerId"
     private static let lastConnectedGatewayKey = "lastConnectedGatewayId"
@@ -17,6 +21,38 @@ enum TunnelStorage {
     private static let exitIPKey = "vpn_exit_ip"
     private static let accessEndedKey = "vpn_access_ended"
     private static let unreleasedKey = "vpn_extension_unreleased"
+    private static let userStoppedKey = "vpn_user_stopped"
+    private static let startErrorKey = "vpn_start_error"
+    private static let appliedSessionKey = "vpn_applied_session"
+
+    /// Why the backend refused the last standalone start, in words the app can show.
+    static var startError: String? {
+        get { TunnelConfig.sharedDefaults.string(forKey: startErrorKey) }
+        set { TunnelConfig.sharedDefaults.set(newValue, forKey: startErrorKey) }
+    }
+
+    /// The session whose config the running tunnel last accepted, so the app can tell a switch
+    /// worked even if the reply to it was lost.
+    static var appliedSessionId: String? {
+        get { TunnelConfig.sharedDefaults.string(forKey: appliedSessionKey) }
+        set { TunnelConfig.sharedDefaults.set(newValue, forKey: appliedSessionKey) }
+    }
+
+    /// Set when the system reports that the user turned the tunnel off, so the app doesn't treat
+    /// it as a dropped connection and turn it back on.
+    static var userStopped: Bool {
+        get { TunnelConfig.sharedDefaults.bool(forKey: userStoppedKey) }
+        set { TunnelConfig.sharedDefaults.set(newValue, forKey: userStoppedKey) }
+    }
+
+    /// The user's tunnel toggles, saved by the app. On when never saved.
+    static var ipv6Enabled: Bool { option("tunnelIPv6Enabled") }
+    static var blockAds: Bool { option("tunnelBlockAds") }
+    static var blockMalware: Bool { option("tunnelBlockMalware") }
+
+    private static func option(_ key: String) -> Bool {
+        TunnelConfig.sharedDefaults.object(forKey: key) as? Bool ?? true
+    }
 
     /// Leaves a session the extension couldn't release for the app to retry. Without this the id
     /// is lost once a new session replaces it, and its device slot is never freed.

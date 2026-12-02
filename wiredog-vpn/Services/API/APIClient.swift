@@ -70,8 +70,10 @@ actor APIClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         // Add auth header if required and available
+        var sentToken: String?
         if endpoint.requiresAuth {
             if let token = keychainService.getAuthToken() {
+                sentToken = token
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
         }
@@ -106,7 +108,10 @@ actor APIClient {
         // every authenticated request (see verifyToken in the backend's auth middleware) so an
         // actively-used app never hits its token's flat TTL. Persist it whenever present, even on
         // a non-2xx response, since the token itself was still valid to make the renewal decision.
-        if let refreshedToken = httpResponse.value(forHTTPHeaderField: "X-Refreshed-Token") {
+        // Only while the login the request was sent with is still the stored one: a reply that
+        // arrives after sign-out must not sign the device back in.
+        if let refreshedToken = httpResponse.value(forHTTPHeaderField: "X-Refreshed-Token"),
+           let sentToken, keychainService.getAuthToken() == sentToken {
             keychainService.saveAuthToken(refreshedToken)
         }
 

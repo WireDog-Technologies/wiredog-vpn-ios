@@ -60,13 +60,17 @@ struct ConnectRequest: Encodable {
     // Which of the organization's named Dedicated IP gateways was picked. Omitted for the shared
     // network.
     let dedicatedIpId: Int?
+    // Set only when retrying an in-tunnel server switch refused at the device limit: the old
+    // session is released right after, so the backend allows one extra slot. Omitted otherwise.
+    let isSwitch: Bool?
 
-    init(serverId: String, localMode: Bool = false, blockAds: Bool = true, blockMalware: Bool = true, dedicatedIpId: Int? = nil) {
+    init(serverId: String, localMode: Bool = false, blockAds: Bool = true, blockMalware: Bool = true, dedicatedIpId: Int? = nil, isSwitch: Bool? = nil) {
         self.serverId = serverId
         self.localMode = localMode
         self.blockAds = blockAds
         self.blockMalware = blockMalware
         self.dedicatedIpId = dedicatedIpId
+        self.isSwitch = isSwitch
     }
 }
 

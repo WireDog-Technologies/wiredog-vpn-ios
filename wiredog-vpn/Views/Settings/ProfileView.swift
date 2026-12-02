@@ -280,7 +280,7 @@ struct ProfileView: View {
 
                     // Sign Out Button
                     Button(action: {
-                        if vpnManager.connectionState == .disconnected {
+                        if vpnManager.connectionState == .disconnected && !vpnManager.isTrafficBlocked {
                             showLogoutAlert = true
                         } else {
                             showLogoutBlockedAlert = true
@@ -322,7 +322,7 @@ struct ProfileView: View {
                             .padding(.bottom, 16)
                     } else {
                         Button(action: {
-                            if vpnManager.connectionState == .disconnected {
+                            if vpnManager.connectionState == .disconnected && !vpnManager.isTrafficBlocked {
                                 showDeleteFlow = true
                             } else {
                                 showDeleteBlockedAlert = true
@@ -368,7 +368,7 @@ struct ProfileView: View {
         .alert("Disconnect Required", isPresented: $showLogoutBlockedAlert) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Please disconnect the VPN before signing out.")
+            Text("Please disconnect the VPN, or turn off blocking, before signing out.")
         }
         .sheet(isPresented: $showDeleteFlow) {
             DeleteAccountFlowView(profile: authService.currentUser) { answer in
@@ -416,7 +416,7 @@ struct ProfileView: View {
         .alert("Disconnect Required", isPresented: $showDeleteBlockedAlert) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Please disconnect the VPN before deleting your account.")
+            Text("Please disconnect the VPN, or turn off blocking, before deleting your account.")
         }
     }
 }

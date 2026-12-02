@@ -9,16 +9,16 @@ enum TunnelAPIError: Error {
     case requestFailed(Int)
     case networkError(Error)
     case decodingFailed
+    /// The backend said no, with a reason worth showing the user.
+    case refused(String)
 }
 
-#if os(iOS)
 enum TunnelAccessStatus {
     case active(until: Date?)
     case ended(TunnelAccessEndedReason)
     /// The backend could not be asked, or its answer made no sense. Never ends a tunnel.
     case unknown
 }
-#endif
 
 struct TunnelConnectResult {
     let wgConfig: String
@@ -32,7 +32,7 @@ enum TunnelAPIClient {
     private static let connectTimeout: TimeInterval = 15
     private static let disconnectTimeout: TimeInterval = 8
 
-    static func connect(token: String, serverId: String, dedicatedIpId: Int? = nil) async throws -> TunnelConnectResult {
+    static func connect(token: String, serverId: String, dedicatedIpId: Int? = nil, ipv6Enabled: Bool = true, blockAds: Bool = true, blockMalware: Bool = true) async throws -> TunnelConnectResult {
         var request = URLRequest(url: TunnelConfig.apiBaseURL.appendingPathComponent("/vpn/connect"))
         request.httpMethod = "POST"
         request.timeoutInterval = connectTimeout
@@ -40,14 +40,12 @@ enum TunnelAPIClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        // Mirrors ConnectRequest's default field values (blockAds/blockMalware on, not local mode) —
-        // the extension has no access to the user's saved preference toggles, only whatever the last
-        // app-driven connect persisted into the tunnel config itself.
+        // The toggles are the ones the app saved to the App Group.
         var body: [String: Any] = [
             "serverId": serverId,
             "localMode": false,
-            "blockAds": true,
-            "blockMalware": true
+            "blockAds": blockAds,
+            "blockMalware": blockMalware
         ]
         if let dedicatedIpId {
             body["dedicatedIpId"] = dedicatedIpId
@@ -69,6 +67,15 @@ enum TunnelAPIClient {
         if httpResponse.statusCode == 401 {
             throw TunnelAPIError.unauthorized
         }
+        // 403 and the device-limit 429 explain themselves. (429 is also plain rate limiting.)
+        if httpResponse.statusCode == 403 || httpResponse.statusCode == 429,
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let message = json["error"] as? String,
+           httpResponse.statusCode == 403 || message.contains("Connection limit exceeded") {
+            throw TunnelAPIError.refused(httpResponse.statusCode == 429
+                ? "You've reached your 5-device limit. Disconnect another device to continue."
+                : message)
+        }
         guard (200...299).contains(httpResponse.statusCode) else {
             throw TunnelAPIError.requestFailed(httpResponse.statusCode)
         }
@@ -78,7 +85,7 @@ enum TunnelAPIClient {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sessionId = json["sessionId"] as? String,
               let config = json["config"] as? [String: Any],
-              let wgConfig = buildWgQuickConfig(from: config) else {
+              let wgConfig = buildWgQuickConfig(from: config, ipv6Enabled: ipv6Enabled) else {
             throw TunnelAPIError.decodingFailed
         }
 
@@ -91,7 +98,6 @@ enum TunnelAPIClient {
         TunnelKeychain.replaceAuthToken(refreshed, ifStillStored: token)
     }
 
-    #if os(iOS)
     /// Asks /auth/me whether this account may still use the service. The entitlement rule mirrors
     /// UserProfile.hasEntitlement in the app; keep the two in step.
     static func accessStatus(token: String) async -> TunnelAccessStatus {
@@ -132,7 +138,6 @@ enum TunnelAPIClient {
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: string)
     }
-    #endif
 
     static func disconnect(token: String, sessionId: String) async throws {
         var request = URLRequest(url: TunnelConfig.apiBaseURL.appendingPathComponent("/vpn/disconnect"))
@@ -155,9 +160,9 @@ enum TunnelAPIClient {
     }
 
     /// Extension-local equivalent of TunnelConfigService.buildWgQuickConfig(from:ipv6Enabled:) — kept
-    /// separate for the same reason as the rest of this file. Always builds with IPv6 left enabled,
-    /// matching that function's default, since the extension can't see the user's saved toggle.
-    private static func buildWgQuickConfig(from config: [String: Any]) -> String? {
+    /// separate for the same reason as the rest of this file. With IPv6 off, only the IPv4 address is
+    /// kept and AllowedIPs is left alone, as the app does.
+    private static func buildWgQuickConfig(from config: [String: Any], ipv6Enabled: Bool) -> String? {
         guard let privateKey = config["privateKey"] as? String,
               let address = config["address"] as? String,
               let dns = config["dns"] as? String,
@@ -174,10 +179,16 @@ enum TunnelAPIClient {
             return nil
         }
 
+        let interfaceAddress = ipv6Enabled ? address : address
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.contains(":") }
+            .joined(separator: ", ")
+
         return """
         [Interface]
         PrivateKey = \(privateKey)
-        Address = \(address)
+        Address = \(interfaceAddress)
         DNS = \(dns)
         Jc = \(jc)
         Jmin = \(jmin)

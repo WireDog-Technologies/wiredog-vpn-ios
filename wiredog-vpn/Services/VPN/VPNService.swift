@@ -15,6 +15,7 @@ enum VPNError: LocalizedError {
     case cancelled
     case deviceLimitReached
     case accessEnded(String)
+    case refused(String)
 
     var errorDescription: String? {
         switch self {
@@ -41,6 +42,8 @@ enum VPNError: LocalizedError {
         case .deviceLimitReached:
             return "You've reached your 5-device limit. Disconnect another device to continue."
         case .accessEnded(let message):
+            return message
+        case .refused(let message):
             return message
         }
     }
@@ -81,6 +84,9 @@ class VPNService: ObservableObject {
     private var statusObserver: NSObjectProtocol?
     private var statisticsTimer: Timer?
     private var userInitiatedDisconnect = false
+    // Counts disconnect() calls, so a server switch can tell one happened while it was waiting.
+    private var disconnectGeneration = 0
+    private var isSwitchingInsideTunnel = false
     private var reconnectAttempts = 0
     var maxReconnectAttempts = 10
     private var reconnectTask: Task<Void, Never>?
@@ -91,15 +97,10 @@ class VPNService: ObservableObject {
     private var lastBlockMalwareEnabled = true
     private var health = TunnelHealth()
     private var foregroundedAt: Date?
-    private var connectedSince: Date?
     // WireGuard renegotiates session keys every 120s (REKEY_AFTER_TIME). last_handshake_time_sec is only
     // updated on a full cryptographic handshake — NOT on keepalive packets. A healthy connection can
     // legitimately have a handshake up to ~180s old, so the threshold must exceed that.
     private static let foregroundGracePeriod: TimeInterval = 8
-    // A connection that drops before staying up this long never really established — clean up its
-    // backend session slot immediately instead of blindly reconnecting and leaking another increment.
-    static let defaultMinimumStableConnectionDuration: TimeInterval = 30
-    var minimumStableConnectionDuration: TimeInterval = VPNService.defaultMinimumStableConnectionDuration
     // Exponential backoff base/cap for auto-reconnect: 1s, 2s, 4s, 8s, 15s max by default.
     var reconnectBaseDelay: TimeInterval = 1.0
     var reconnectMaxDelay: TimeInterval = 15.0
@@ -243,17 +244,25 @@ class VPNService: ObservableObject {
             updateConnectionState()
 
             if let storedSessionId = Self.sharedDefaults.string(forKey: Self.sessionIdKey) {
-                if connectionState == .connected {
-                    // Tunnel survived the app kill (iOS Network Extension keeps running).
-                    // Restore the session token so disconnect() can notify the backend correctly.
+                if connectionState != .disconnected {
+                    // Tunnel survived the app kill (iOS Network Extension keeps running), or is
+                    // coming up. Either way the session is in use.
                     self.sessionId = storedSessionId
-                    LogService.shared.logService("CONN_COUNTER: relaunch found live tunnel, restored session \(Self.short(storedSessionId))")
+                    restoreReconnectContext()
+                    LogService.shared.logService("CONN_COUNTER: relaunch found live tunnel (\(connectionState)), restored session \(Self.short(storedSessionId))")
+                } else if vpnManager?.isOnDemandEnabled == true {
+                    // iOS may be about to start the tunnel, and the extension releases it then.
+                    self.sessionId = storedSessionId
+                    LogService.shared.logService("CONN_COUNTER: relaunch found stored session \(Self.short(storedSessionId)) with on-demand on — leaving it to the extension")
                 } else {
-                    // Tunnel is gone — call /disconnect to decrement the backend counter.
-                    LogService.shared.logService("CONN_COUNTER: relaunch found stored session \(Self.short(storedSessionId)) but tunnel status is \(connectionState) — releasing it", level: .warning)
-                    Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
-                    cleanupOrphanedSession(storedSessionId, reason: "crash recovery — stale session")
+                    LogService.shared.logService("CONN_COUNTER: relaunch found stored session \(Self.short(storedSessionId)) but the tunnel is down — releasing it", level: .warning)
+                    releaseSharedSession(reason: "crash recovery — stale session")
                 }
+            }
+
+            if connectionState == .disconnected && Self.sharedDefaults.bool(forKey: Self.userStoppedKey) {
+                // Turned off while the app wasn't running: auto-connect must not undo it.
+                UserDefaults.standard.set(true, forKey: VPNManager.userManuallyDisconnectedKey)
             }
 
             // Retry any /disconnect calls that were owed but never confirmed — e.g. the app lost
@@ -321,6 +330,77 @@ class VPNService: ObservableObject {
         }
     }
 
+    /// True when the saved profile blocks traffic or lets iOS restart the tunnel by itself.
+    var isProfileBlocking: Bool {
+        guard let manager = vpnManager, manager.isEnabled else { return false }
+        if manager.isOnDemandEnabled { return true }
+        #if os(iOS)
+        return (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks ?? false
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether the saved profile keeps the local network outside the tunnel.
+    var isLANAccessAllowed: Bool {
+        #if os(iOS)
+        return (vpnManager?.protocolConfiguration as? NETunnelProviderProtocol)?.excludeLocalNetworks ?? false
+        #else
+        return false
+        #endif
+    }
+
+    /// Turns the kill switch and on-demand off in the saved profile. Needs no network. Does not
+    /// stop a running tunnel.
+    @discardableResult
+    func removeBlock() async -> Bool {
+        guard let manager = vpnManager, isProfileBlocking else { return true }
+        do {
+            try await manager.loadFromPreferences()
+            configureKillSwitch(enabled: false, for: manager)
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            LogService.shared.logService("Could not remove the kill switch: \(error.localizedDescription)", level: .error)
+            return false
+        }
+        refreshKillSwitchState()
+        return true
+    }
+
+    /// The one way a session is released: whatever shared storage holds, which the app and the
+    /// extension both write. The app's own `sessionId` is only a copy and may be old.
+    private func releaseSharedSession(reason: String) {
+        let held = Self.sharedDefaults.string(forKey: Self.sessionIdKey)
+        sessionId = nil
+        Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
+        if let held {
+            cleanupOrphanedSession(held, reason: reason)
+        } else {
+            LogService.shared.logService("CONN_COUNTER: no session to release (\(reason))")
+        }
+    }
+
+    /// For a tunnel this process didn't start: what is needed to reconnect it.
+    private func restoreReconnectContext() {
+        guard currentServerId == nil, let last = ServerStorage.lastConnectedServer else { return }
+        currentServerId = last.serverId
+        currentGatewayId = last.gatewayId
+        let options = ServerStorage.tunnelOptions
+        lastIPv6Enabled = options.ipv6Enabled
+        lastBlockAdsEnabled = options.blockAds
+        lastBlockMalwareEnabled = options.blockMalware
+        lastKillSwitchEnabled = vpnManager?.isOnDemandEnabled ?? false
+        lastLANAccessEnabled = isLANAccessAllowed
+    }
+
+    private func stopReconnecting() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempts = 0
+    }
+
     // MARK: - Connection Methods
 
     func connect(serverId: String, gatewayId: Int? = nil, killSwitchEnabled: Bool, ipv6Enabled: Bool = true, lanAccessEnabled: Bool = true, blockAdsEnabled: Bool = true, blockMalwareEnabled: Bool = true) async throws {
@@ -376,12 +456,13 @@ class VPNService: ObservableObject {
 
         // The account was just verified, so anything the tunnel recorded earlier is out of date.
         Self.sharedDefaults.removeObject(forKey: Self.accessEndedKey)
+        Self.sharedDefaults.removeObject(forKey: Self.userStoppedKey)
+        ServerStorage.saveTunnelOptions(.init(ipv6Enabled: ipv6Enabled, blockAds: blockAdsEnabled, blockMalware: blockMalwareEnabled))
         connectionState = .connecting
         isPreparingTunnel = true
         error = nil
         isConnectionHealthy = true
         health = TunnelHealth()
-        connectedSince = nil
         if !isReconnecting {
             userInitiatedDisconnect = false
             reconnectAttempts = 0
@@ -392,27 +473,24 @@ class VPNService: ObservableObject {
         lastBlockAdsEnabled = blockAdsEnabled
         lastBlockMalwareEnabled = blockMalwareEnabled
 
+        // Set once this attempt has saved a blocking profile, so a failure can undo it.
+        var didEnableKillSwitch = false
+
         do {
             // Phase 1: Fetch WireGuard configuration from API
             let connectRequest = ConnectRequest(serverId: serverId, blockAds: blockAdsEnabled, blockMalware: blockMalwareEnabled, dedicatedIpId: gatewayId)
             #if DEBUG && targetEnvironment(simulator) && os(tvOS)
             let response = VPNSimulation.connectResponse(serverId: serverId)
             #else
-            let response: ConnectResponse = try await apiClient.request(
-                endpoint: .connect,
-                body: connectRequest
-            )
+            let response = try await requestSession(connectRequest)
             #endif
 
             // TODO: Test whether vpn_session_id can be replayed to re-authenticate with the backend.
             // If it can, migrate this to Keychain (same pattern as auth token in KeychainService).
-            // /connect just incremented the counter. If we were already holding a session, assigning over it
-            // orphans that counter increment until something else releases it — the classic counter leak.
-            if let previous = self.sessionId, previous != response.sessionId {
-                LogService.shared.logService("CONN_COUNTER: /connect returned session \(Self.short(response.sessionId)) while still holding \(Self.short(previous)) — old counter increment is now orphaned", level: .error)
-            }
-            if let extensionSession = Self.sharedDefaults.string(forKey: Self.sessionIdKey), extensionSession != self.sessionId, extensionSession != response.sessionId {
-                LogService.shared.logService("CONN_COUNTER: shared store holds session \(Self.short(extensionSession)) not known to the app (extension-originated?) — overwriting with \(Self.short(response.sessionId))", level: .error)
+            // /connect just incremented the counter. A session still saved here is about to be
+            // replaced, so release it or its slot is never freed.
+            if let previous = Self.sharedDefaults.string(forKey: Self.sessionIdKey), previous != response.sessionId {
+                cleanupOrphanedSession(previous, reason: "replaced by a new connect")
             }
             LogService.shared.logService("CONN_COUNTER: +1 /connect granted session \(Self.short(response.sessionId)) server=\(serverId) reconnect=\(isReconnecting)")
             self.sessionId = response.sessionId
@@ -423,6 +501,9 @@ class VPNService: ObservableObject {
             // Lets the WireDogTunnel extension know which server to reconnect to if it's ever
             // started standalone (e.g. from iOS Settings > VPN) rather than through the app.
             ServerStorage.setLastConnectedServer(serverId, gatewayId: gatewayId)
+
+            // Cancelled while /connect was out: it was allowed to finish so there is an id to release.
+            try Task.checkCancellation()
             LogService.shared.logService("Connecting to server \(serverId)")
 
             // Phase 2: Build WireGuard configuration
@@ -439,6 +520,7 @@ class VPNService: ObservableObject {
 
             // Configure kill switch
             configureKillSwitch(enabled: killSwitchEnabled, lanAccessEnabled: lanAccessEnabled, for: manager)
+            didEnableKillSwitch = killSwitchEnabled
 
             // Assert enabled every connect, not just on first creation — a different VPN app (or
             // the user editing configs in Settings) can leave iOS having flipped our own manager's
@@ -489,26 +571,26 @@ class VPNService: ObservableObject {
 
         } catch let vpnError as VPNError {
             LogService.shared.logService("Connect failed: \(vpnError.localizedDescription ?? "unknown error")", level: .error)
-            cleanupLeakedSessionIfNeeded()
+            await abandonConnect(removingBlock: didEnableKillSwitch)
             connectionState = .disconnected
             self.error = vpnError
             throw vpnError
         } catch let nsError as NSError where nsError.domain == NEVPNErrorDomain {
             LogService.shared.logService("Connect failed: NEVPNError \(nsError.code) — \(nsError.localizedDescription)", level: .error)
-            cleanupLeakedSessionIfNeeded()
+            await abandonConnect(removingBlock: didEnableKillSwitch)
             connectionState = .disconnected
             let vpnError = Self.mapNEVPNError(nsError)
             self.error = vpnError
             throw vpnError
         } catch APIError.deviceLimitReached {
             LogService.shared.logService("Connect failed: device limit reached", level: .error)
-            cleanupLeakedSessionIfNeeded()
+            await abandonConnect(removingBlock: didEnableKillSwitch)
             connectionState = .disconnected
             let vpnError = VPNError.deviceLimitReached
             self.error = vpnError
             throw vpnError
         } catch {
-            cleanupLeakedSessionIfNeeded()
+            await abandonConnect(removingBlock: didEnableKillSwitch)
             connectionState = .disconnected
             if Self.isCancellation(error) {
                 // User-initiated cancel (tap-again-to-cancel) — expected, not a failure.
@@ -520,6 +602,204 @@ class VPNService: ObservableObject {
             let vpnError = VPNError.connectionFailed(error.localizedDescription)
             self.error = vpnError
             throw vpnError
+        }
+    }
+
+    /// Asks the backend for a session. The request is not cancelled with the caller: the server
+    /// counts the device as soon as it receives it, and without the reply there is no id to release.
+    private func requestSession(_ request: ConnectRequest) async throws -> ConnectResponse {
+        try Task.checkCancellation()
+        let client = apiClient
+        return try await Task { () throws -> ConnectResponse in
+            try await client.request(endpoint: .connect, body: request)
+        }.value
+    }
+
+    /// Undoes a connect that did not finish. A first connect takes its kill switch back out; a
+    /// reconnect leaves it in place, which is what the kill switch is for.
+    private func abandonConnect(removingBlock: Bool) async {
+        cleanupLeakedSessionIfNeeded()
+        if removingBlock && !isReconnecting {
+            await removeBlock()
+            // On-demand may have started a tunnel once the profile was saved.
+            vpnManager?.vpnConnection.stopVPNTunnel()
+        }
+    }
+
+    // MARK: - Starting Without the App's Own Request
+
+    /// Starts the tunnel with no config, so the extension fetches one itself. Used while the kill
+    /// switch is blocking: the app's own requests can't get out then, the extension's can.
+    /// `lanAccessEnabled` rewrites the kill switch settings; nil leaves the profile as it is.
+    func startBlockedTunnel(serverId: String, gatewayId: Int?, lanAccessEnabled: Bool?, userRequested: Bool) async throws {
+        guard !connectInFlight else { throw VPNError.alreadyConnecting }
+        connectInFlight = true
+        defer {
+            connectInFlight = false
+            isPreparingTunnel = false
+        }
+        guard let manager = vpnManager else { throw VPNError.managerNotAvailable }
+
+        LogService.shared.logService("Starting tunnel through the extension for server \(serverId) (userRequested=\(userRequested))")
+        ServerStorage.setLastConnectedServer(serverId, gatewayId: gatewayId)
+        currentServerId = serverId
+        currentGatewayId = gatewayId
+        Self.sharedDefaults.removeObject(forKey: Self.userStoppedKey)
+        Self.sharedDefaults.removeObject(forKey: Self.accessEndedKey)
+        Self.sharedDefaults.removeObject(forKey: Self.startErrorKey)
+        if userRequested {
+            userInitiatedDisconnect = false
+            reconnectAttempts = 0
+            error = nil
+            // A tap is a fresh try: don't make it wait out the extension's retry delay.
+            Self.sharedDefaults.removeObject(forKey: "standalone_connect_failure_count")
+            Self.sharedDefaults.removeObject(forKey: "standalone_connect_last_failure_at")
+        }
+
+        connectionState = .connecting
+        isPreparingTunnel = true
+        isConnectionHealthy = true
+        health = TunnelHealth()
+        let generation = disconnectGeneration
+
+        do {
+            manager.isEnabled = true
+            if let lanAccessEnabled {
+                lastKillSwitchEnabled = true
+                lastLANAccessEnabled = lanAccessEnabled
+                configureKillSwitch(enabled: true, lanAccessEnabled: lanAccessEnabled, for: manager)
+            }
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            try Task.checkCancellation()
+            guard generation == disconnectGeneration else { throw CancellationError() }
+            try await startTunnelWithAutoSwapRetry(manager: manager, options: nil)
+            isPreparingTunnel = false
+            try Task.checkCancellation()
+            startStatisticsPolling()
+            // On-demand may have brought it up already, in which case no status change follows.
+            if manager.vpnConnection.status == .connected {
+                updateConnectionState()
+            }
+        } catch is CancellationError {
+            // Only a user's cancel lifts the block. Being replaced by another start (a different
+            // server picked, say) must leave it in place.
+            if userInitiatedDisconnect {
+                await removeBlock()
+                manager.vpnConnection.stopVPNTunnel()
+            }
+            connectionState = .disconnected
+            throw VPNError.cancelled
+        } catch let nsError as NSError where nsError.domain == NEVPNErrorDomain {
+            connectionState = .disconnected
+            let vpnError = Self.mapNEVPNError(nsError)
+            self.error = vpnError
+            throw vpnError
+        } catch {
+            connectionState = .disconnected
+            let vpnError = VPNError.connectionFailed(error.localizedDescription)
+            self.error = vpnError
+            throw vpnError
+        }
+    }
+
+    /// Stops the tunnel and starts it again without lifting the kill switch in between.
+    func restartKeepingBlock(serverId: String, gatewayId: Int?, lanAccessEnabled: Bool) async throws {
+        LogService.shared.logService("Restarting tunnel with the kill switch held")
+        let generation = disconnectGeneration
+        userInitiatedDisconnect = true
+        stopReconnecting()
+        // Saved before stopping: on-demand can restart the tunnel the moment it stops.
+        ServerStorage.setLastConnectedServer(serverId, gatewayId: gatewayId)
+        vpnManager?.vpnConnection.stopVPNTunnel()
+
+        for _ in 0..<80 {
+            let status = vpnManager?.vpnConnection.status
+            if status == .disconnected || status == .invalid { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        // Turned off while waiting: starting again would put the block back.
+        guard generation == disconnectGeneration else { throw VPNError.cancelled }
+
+        try await startBlockedTunnel(serverId: serverId, gatewayId: gatewayId, lanAccessEnabled: lanAccessEnabled, userRequested: true)
+    }
+
+    // MARK: - Switching Inside the Tunnel
+
+    /// Moves the running tunnel to another server (or new DNS / IPv6 options) without stopping it,
+    /// so nothing leaves outside it. The old session is released only afterwards, through the new
+    /// server: releasing it first would cut the tunnel carrying the request.
+    func switchInsideTunnel(serverId: String, gatewayId: Int?, ipv6Enabled: Bool, blockAdsEnabled: Bool, blockMalwareEnabled: Bool) async throws {
+        guard connectionState == .connected, let manager = vpnManager else { throw VPNError.notConnected }
+        guard !connectInFlight else { throw VPNError.alreadyConnecting }
+        connectInFlight = true
+        isSwitchingInsideTunnel = true
+        defer {
+            connectInFlight = false
+            isSwitchingInsideTunnel = false
+        }
+
+        let generation = disconnectGeneration
+        LogService.shared.logService("Switching inside the tunnel to server \(serverId)")
+
+        let response: ConnectResponse
+        do {
+            let request = ConnectRequest(serverId: serverId, blockAds: blockAdsEnabled, blockMalware: blockMalwareEnabled, dedicatedIpId: gatewayId)
+            #if DEBUG && targetEnvironment(simulator) && os(tvOS)
+            response = VPNSimulation.connectResponse(serverId: serverId)
+            #else
+            do {
+                response = try await requestSession(request)
+            } catch APIError.deviceLimitReached {
+                // At the limit with this device's own session counted: ask again as a switch.
+                LogService.shared.logService("CONN_COUNTER: switch refused at the device limit — retrying as a switch")
+                response = try await requestSession(ConnectRequest(serverId: serverId, blockAds: blockAdsEnabled, blockMalware: blockMalwareEnabled, dedicatedIpId: gatewayId, isSwitch: true))
+            }
+            #endif
+        } catch APIError.deviceLimitReached {
+            throw VPNError.deviceLimitReached
+        } catch let error where Self.isCancellation(error) {
+            throw VPNError.cancelled
+        }
+        LogService.shared.logService("CONN_COUNTER: +1 /connect granted session \(Self.short(response.sessionId)) server=\(serverId) (switch)")
+
+        guard !Task.isCancelled, generation == disconnectGeneration else {
+            cleanupOrphanedSession(response.sessionId, reason: "switch cancelled")
+            throw VPNError.cancelled
+        }
+
+        let wgConfig = TunnelConfigService.buildWgQuickConfig(from: response.config, ipv6Enabled: ipv6Enabled)
+        let replied = await manager.vpnConnection.updateTunnelConfiguration(wgConfig, sessionId: response.sessionId)
+        // A lost or late reply doesn't mean it failed: the extension also records what it accepted.
+        // Releasing a session the tunnel is using would leave it dead.
+        guard replied || Self.sharedDefaults.string(forKey: Self.appliedSessionKey) == response.sessionId else {
+            cleanupOrphanedSession(response.sessionId, reason: "tunnel did not accept the new server")
+            throw VPNError.connectionFailed("The VPN could not switch servers")
+        }
+        guard generation == disconnectGeneration else {
+            cleanupOrphanedSession(response.sessionId, reason: "disconnected during a switch")
+            throw VPNError.cancelled
+        }
+
+        let previous = Self.sharedDefaults.string(forKey: Self.sessionIdKey)
+        sessionId = response.sessionId
+        Self.sharedDefaults.set(response.sessionId, forKey: Self.sessionIdKey)
+        Self.storeExitIP(response.server?.exitIp, forSession: response.sessionId)
+        currentServerId = serverId
+        currentGatewayId = gatewayId
+        lastIPv6Enabled = ipv6Enabled
+        lastBlockAdsEnabled = blockAdsEnabled
+        lastBlockMalwareEnabled = blockMalwareEnabled
+        ServerStorage.setLastConnectedServer(serverId, gatewayId: gatewayId)
+        ServerStorage.saveTunnelOptions(.init(ipv6Enabled: ipv6Enabled, blockAds: blockAdsEnabled, blockMalware: blockMalwareEnabled))
+        health = TunnelHealth()
+        isConnectionHealthy = true
+
+        // Pooled connections were opened through the old server.
+        await apiClient.resetConnections()
+        if let previous, previous != response.sessionId {
+            cleanupOrphanedSession(previous, reason: "switched server")
         }
     }
 
@@ -559,7 +839,7 @@ class VPNService: ObservableObject {
     /// means our own manager's `isEnabled` flag had drifted to false (e.g. iOS reacting to another
     /// VPN app's config being edited/activated), not that the swap itself is disallowed — so we
     /// re-assert `isEnabled`, re-save/reload, and retry once before surfacing it as a real error.
-    private func startTunnelWithAutoSwapRetry(manager: VPNTunnelManaging, options: [String: NSObject]) async throws {
+    private func startTunnelWithAutoSwapRetry(manager: VPNTunnelManaging, options: [String: NSObject]?) async throws {
         do {
             try manager.vpnConnection.startVPNTunnel(options: options)
         } catch let nsError as NSError where nsError.domain == NEVPNErrorDomain
@@ -592,65 +872,76 @@ class VPNService: ObservableObject {
         }
     }
 
-    /// Cancels an in-progress auto-reconnect loop (backoff wait or an active retry attempt).
-    /// No-ops if not currently reconnecting — an in-flight *first* connect attempt is cancelled
-    /// by the caller cancelling its own wrapping Task instead, since connect() is cancellation-aware.
-    /// If a session was already claimed by the most recent retry attempt, disconnects it so the
-    /// counter stays net-zero even if this fires mid-retry rather than during the backoff wait.
+    /// Cancels whatever is coming up, whether a first connect, a reconnect or a start by iOS.
+    /// A cancel always lifts the kill switch: the user has asked for the VPN to be off.
     func cancelConnect() {
-        guard isReconnecting else { return }
-        LogService.shared.logService("CONN_COUNTER: cancelConnect during reconnect, session=\(Self.short(sessionId)) attempt=\(reconnectAttempts)")
-        userInitiatedDisconnect = true
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isReconnecting = false
-        reconnectAttempts = 0
-        if sessionId != nil {
+        if isReconnecting {
+            LogService.shared.logService("CONN_COUNTER: cancelConnect during reconnect, session=\(Self.short(sessionId)) attempt=\(reconnectAttempts)")
+            userInitiatedDisconnect = true
+            disconnectGeneration += 1
+            stopReconnecting()
+            releaseSharedSession(reason: "reconnect cancelled")
+            currentServerId = nil
+            currentGatewayId = nil
+            Task {
+                await removeBlock()
+                vpnManager?.vpnConnection.stopVPNTunnel()
+            }
+        } else if isSwitchingInsideTunnel {
+            // A tunnel is already up; cancelling means turning it off.
+            if connectionState == .connected || connectionState == .connecting {
+                Task { await disconnect() }
+            }
+        } else if connectInFlight {
+            // The caller cancels the task running connect(), which cleans up after itself.
+            userInitiatedDisconnect = true
+            if connectionState == .connecting {
+                connectionState = .disconnecting
+            }
+        } else if connectionState == .connecting {
             Task { await disconnect() }
         }
     }
 
+    /// Ends the VPN because the account is being signed out: releases the session (waiting for
+    /// that while the token may still work), lifts any block and stops the tunnel. A release that
+    /// can't be sent stays pending for the same account.
+    func disconnectForSignOut() async {
+        await waitUntilLoaded()
+        await disconnect()
+        if Self.sharedDefaults.string(forKey: Self.sessionIdKey) != nil {
+            releaseSharedSession(reason: "signed out")
+        }
+        await lastCleanupTask?.value
+    }
+
+    /// Turns the VPN off from any state, including blocked with no tunnel.
     func disconnect() async {
-        guard connectionState == .connected || connectionState == .connecting else { return }
+        let isActive = connectionState == .connected || connectionState == .connecting
+        guard isActive || isReconnecting || (connectionState == .disconnected && isProfileBlocking) else { return }
 
         userInitiatedDisconnect = true
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isReconnecting = false
+        disconnectGeneration += 1
+        stopReconnecting()
         isConnectionHealthy = true
-        connectionState = .disconnecting
+        if isActive {
+            connectionState = .disconnecting
+        }
 
         // Stop statistics polling
         stopStatisticsPolling()
 
-        let capturedSessionId = sessionId
-        LogService.shared.logService("CONN_COUNTER: disconnect() releasing session \(Self.short(capturedSessionId)) (state was \(connectionState))")
-        self.sessionId = nil
-        Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
-        self.currentServerId = nil
-        self.currentGatewayId = nil
-        self.connectedSince = nil
+        releaseSharedSession(reason: "user-initiated disconnect")
+        currentServerId = nil
+        currentGatewayId = nil
 
         // Disable kill switch before stopping tunnel so the user has internet while disconnected.
         // It will be re-enabled on the next connect if the setting is still on.
-        // Asked of the profile itself: lastKillSwitchEnabled is false after a relaunch, which used
-        // to leave on-demand on, so iOS restarted the tunnel right after Disconnect.
-        if let manager = vpnManager, manager.isOnDemandEnabled {
-            configureKillSwitch(enabled: false, for: manager)
-            try? await manager.saveToPreferences()
-            try? await manager.loadFromPreferences()
-        }
+        await removeBlock()
 
         // Stop VPN tunnel
         vpnManager?.vpnConnection.stopVPNTunnel()
         LogService.shared.logService("VPN disconnecting")
-
-        // Notify backend after tunnel stops — non-critical, best-effort
-        if let capturedSessionId = capturedSessionId {
-            cleanupOrphanedSession(capturedSessionId, reason: "user-initiated disconnect")
-        } else {
-            LogService.shared.logService("CONN_COUNTER: disconnect() had no session to release — nothing sent to backend", level: .warning)
-        }
         // Connection state will be updated by status observer
     }
 
@@ -680,7 +971,7 @@ class VPNService: ObservableObject {
         sessionsPendingCleanup.insert(sessionId)
 
         LogService.shared.logService("CONN_COUNTER: -1 queued /disconnect for session \(Self.short(sessionId)) (\(reason))")
-        Self.addPendingDisconnect(sessionId)
+        Self.addPendingDisconnect(sessionId, owner: authService.currentUser?.id ?? authService.lastAccountId)
         let delay = disconnectNotifyDelayNanoseconds
         let client = apiClient
         lastCleanupTask = Task.detached { [weak self] in
@@ -710,6 +1001,17 @@ class VPNService: ObservableObject {
     /// by UserDefaults (thread-safe) + a serial queue, so it can be touched from the detached cleanup
     /// Task without hopping back to the main actor.
     private nonisolated static let pendingDisconnectsKey = "vpn_pending_disconnect_ids"
+    /// [sessionId: account id] for the entries above, kept on this device only. The backend takes a
+    /// release off whichever account sends it, so each must be sent by the account that made it.
+    private nonisolated static let pendingOwnersKey = "vpn_pending_disconnect_accounts"
+    /// Written by the extension ("vpn_user_stopped" ↔ TunnelStorage) when the user turns the
+    /// tunnel off.
+    nonisolated static let userStoppedKey = "vpn_user_stopped"
+    /// Written by the extension ("vpn_start_error" ↔ TunnelStorage) when the backend refuses a
+    /// start it made on its own.
+    nonisolated static let startErrorKey = "vpn_start_error"
+    /// Written by the extension ("vpn_applied_session" ↔ TunnelStorage) when it accepts a new config.
+    nonisolated static let appliedSessionKey = "vpn_applied_session"
     private nonisolated static let pendingDisconnectsQueue = DispatchQueue(label: "com.wiredog.vpn.pendingDisconnects")
 
     /// Shared (App Group) storage for the active session's id — not UserDefaults.standard, since the
@@ -746,7 +1048,7 @@ class VPNService: ObservableObject {
 
     private nonisolated static func adoptExtensionUnreleasedSessions() {
         guard let ids = sharedDefaults.stringArray(forKey: extensionUnreleasedKey) else { return }
-        ids.forEach(addPendingDisconnect)
+        ids.forEach { addPendingDisconnect($0, owner: nil) }
         sharedDefaults.removeObject(forKey: extensionUnreleasedKey)
     }
 
@@ -754,11 +1056,17 @@ class VPNService: ObservableObject {
         UserDefaults(suiteName: Config.appGroupIdentifier) ?? .standard
     }
 
-    private nonisolated static func addPendingDisconnect(_ sessionId: String) {
+    private nonisolated static func addPendingDisconnect(_ sessionId: String, owner: Int?) {
         pendingDisconnectsQueue.sync {
             var ids = Set(UserDefaults.standard.stringArray(forKey: pendingDisconnectsKey) ?? [])
             ids.insert(sessionId)
             UserDefaults.standard.set(Array(ids), forKey: pendingDisconnectsKey)
+
+            var owners = UserDefaults.standard.dictionary(forKey: pendingOwnersKey) as? [String: Int] ?? [:]
+            if let owner, owners[sessionId] == nil {
+                owners[sessionId] = owner
+                UserDefaults.standard.set(owners, forKey: pendingOwnersKey)
+            }
         }
     }
 
@@ -767,6 +1075,11 @@ class VPNService: ObservableObject {
             var ids = Set(UserDefaults.standard.stringArray(forKey: pendingDisconnectsKey) ?? [])
             ids.remove(sessionId)
             UserDefaults.standard.set(Array(ids), forKey: pendingDisconnectsKey)
+
+            var owners = UserDefaults.standard.dictionary(forKey: pendingOwnersKey) as? [String: Int] ?? [:]
+            if owners.removeValue(forKey: sessionId) != nil {
+                UserDefaults.standard.set(owners, forKey: pendingOwnersKey)
+            }
         }
     }
 
@@ -783,7 +1096,10 @@ class VPNService: ObservableObject {
     /// what keeps a repeated retry from double-decrementing a session that's already being retried.
     func retryPendingDisconnects() {
         Self.adoptExtensionUnreleasedSessions()
+        let owners = UserDefaults.standard.dictionary(forKey: Self.pendingOwnersKey) as? [String: Int] ?? [:]
         for sessionId in Self.pendingDisconnectIds() {
+            // Waits until the account that made it is the one signed in.
+            if let owner = owners[sessionId], owner != authService.currentUser?.id { continue }
             cleanupOrphanedSession(sessionId, reason: "retrying pending disconnect from previous launch")
         }
     }
@@ -808,10 +1124,8 @@ class VPNService: ObservableObject {
         defer { isReleasingBlock = false }
 
         userInitiatedDisconnect = true
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isReconnecting = false
-        reconnectAttempts = 0
+        disconnectGeneration += 1
+        stopReconnecting()
 
         do {
             try await manager.loadFromPreferences()
@@ -826,14 +1140,10 @@ class VPNService: ObservableObject {
         stopStatisticsPolling()
         Self.sharedDefaults.removeObject(forKey: Self.accessEndedKey)
 
-        if let held = sessionId ?? Self.sharedDefaults.string(forKey: Self.sessionIdKey) {
-            cleanupOrphanedSession(held, reason: "account access ended")
-        }
-        sessionId = nil
-        Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
+        releaseSharedSession(reason: "account access ended")
         currentServerId = nil
         currentGatewayId = nil
-        connectedSince = nil
+        refreshKillSwitchState()
 
         LogService.shared.logService("Access ended (\(reason)): VPN turned off and kill switch removed", level: .warning)
         error = .accessEnded(reason == "signIn"
@@ -894,31 +1204,42 @@ class VPNService: ObservableObject {
             health = TunnelHealth()
 
             // Auto-reconnect on unexpected disconnect, unless the tunnel ended itself because the
-            // account lost access.
+            // account lost access, or the user turned it off in iOS Settings.
             if accessEndedReason != nil {
                 Task { await releaseBlockIfAccessEnded() }
+            } else if wasActive && !userInitiatedDisconnect && Self.sharedDefaults.bool(forKey: Self.userStoppedKey) {
+                LogService.shared.logService("VPN turned off outside the app — not reconnecting")
+                UserDefaults.standard.set(true, forKey: VPNManager.userManuallyDisconnectedKey)
+                stopReconnecting()
+                // With on-demand on, iOS restarts the tunnel and the extension handles the session.
+                if vpnManager?.isOnDemandEnabled == true {
+                    sessionId = nil
+                } else {
+                    releaseSharedSession(reason: "turned off outside the app")
+                    currentServerId = nil
+                    currentGatewayId = nil
+                }
+            } else if wasActive && !userInitiatedDisconnect,
+                      let reason = Self.sharedDefaults.string(forKey: Self.startErrorKey) {
+                // The backend refused the extension. Trying again would get the same answer.
+                Self.sharedDefaults.removeObject(forKey: Self.startErrorKey)
+                LogService.shared.logService("Tunnel start refused: \(reason)", level: .error)
+                stopReconnecting()
+                // iOS keeps retrying: say it once, until the user tries again.
+                if case .refused(let shown) = error, shown == reason {
+                    LogService.shared.logService("Same refusal as before — not repeating the alert")
+                } else {
+                    error = .refused(reason)
+                }
             } else if wasActive && !userInitiatedDisconnect && currentServerId != nil {
-                let wasStable = connectedSince.map {
-                    Date().timeIntervalSince($0) >= minimumStableConnectionDuration
-                } ?? false
-
-                // Connection never proved itself stable — clean up its slot rather than letting the
-                // upcoming reconnect attempt leak another increment on top of this orphaned one.
-                LogService.shared.logService("CONN_COUNTER: unexpected drop, session=\(Self.short(sessionId)) stable=\(wasStable) — reconnecting", level: .warning)
-                if !wasStable, let staleSessionId = sessionId {
-                    cleanupOrphanedSession(
-                        staleSessionId,
-                        reason: "dropped before \(Int(minimumStableConnectionDuration))s stability threshold"
-                    )
+                LogService.shared.logService("CONN_COUNTER: unexpected drop, session=\(Self.short(sessionId)) — reconnecting", level: .warning)
+                // With on-demand on, the extension releases the old session when it starts again.
+                // Otherwise release it, unless the extension already did on its way down.
+                if vpnManager?.isOnDemandEnabled == true {
+                    sessionId = nil
+                } else {
+                    releaseSharedSession(reason: "tunnel dropped")
                 }
-                if wasStable, let heldSession = sessionId {
-                    // Stable drop: the old increment is not released here; the extension's stopTunnel
-                    // or the backend's own session cleanup has to account for it.
-                    LogService.shared.logService("CONN_COUNTER: forgetting session \(Self.short(heldSession)) without /disconnect (was stable) — reconnect will increment the counter again", level: .warning)
-                }
-                sessionId = nil
-                Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
-                connectedSince = nil
 
                 attemptReconnect()
             }
@@ -930,7 +1251,11 @@ class VPNService: ObservableObject {
             connectionState = .connected
             isReconnecting = false
             reconnectAttempts = 0
-            connectedSince = Date()
+            // The extension may have started this tunnel with a session of its own.
+            if let shared = Self.sharedDefaults.string(forKey: Self.sessionIdKey) {
+                sessionId = shared
+            }
+            restoreReconnectContext()
             if statisticsTimer == nil {
                 startStatisticsPolling()
             }
@@ -945,6 +1270,13 @@ class VPNService: ObservableObject {
 
     // MARK: - Auto-Reconnect
 
+    private static func cannotBeRetried(_ error: VPNError) -> Bool {
+        switch error {
+        case .subscriptionExpired, .notAuthenticated, .deviceLimitReached: return true
+        default: return false
+        }
+    }
+
     func attemptReconnect() {
         guard reconnectAttempts < maxReconnectAttempts,
               let serverId = currentServerId else {
@@ -952,10 +1284,8 @@ class VPNService: ObservableObject {
             if reconnectAttempts >= maxReconnectAttempts {
                 LogService.shared.logService("Reconnection failed after \(maxReconnectAttempts) attempts", level: .error)
                 error = .connectionFailed("Reconnection failed after \(maxReconnectAttempts) attempts")
-                if let staleSessionId = sessionId {
-                    cleanupOrphanedSession(staleSessionId, reason: "reconnect attempts exhausted")
-                    sessionId = nil
-                    Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
+                if vpnManager?.isOnDemandEnabled != true {
+                    releaseSharedSession(reason: "reconnect attempts exhausted")
                 }
                 currentServerId = nil
                 currentGatewayId = nil
@@ -979,15 +1309,19 @@ class VPNService: ObservableObject {
             guard !Task.isCancelled, !userInitiatedDisconnect else { return }
 
             do {
-                try await connect(
-                    serverId: serverId,
-                    gatewayId: currentGatewayId,
-                    killSwitchEnabled: lastKillSwitchEnabled,
-                    ipv6Enabled: lastIPv6Enabled,
-                    lanAccessEnabled: lastLANAccessEnabled,
-                    blockAdsEnabled: lastBlockAdsEnabled,
-                    blockMalwareEnabled: lastBlockMalwareEnabled
-                )
+                if isProfileBlocking {
+                    try await startBlockedTunnel(serverId: serverId, gatewayId: currentGatewayId, lanAccessEnabled: nil, userRequested: false)
+                } else {
+                    try await connect(
+                        serverId: serverId,
+                        gatewayId: currentGatewayId,
+                        killSwitchEnabled: lastKillSwitchEnabled,
+                        ipv6Enabled: lastIPv6Enabled,
+                        lanAccessEnabled: lastLANAccessEnabled,
+                        blockAdsEnabled: lastBlockAdsEnabled,
+                        blockMalwareEnabled: lastBlockMalwareEnabled
+                    )
+                }
             } catch VPNError.anotherVPNActive {
                 // Not a transient failure — retrying against a system VPN slot another app
                 // owns will just fail the same way every time until the user switches back
@@ -997,14 +1331,22 @@ class VPNService: ObservableObject {
                 reconnectAttempts = 0
                 currentServerId = nil
                 currentGatewayId = nil
-                if let staleSessionId = sessionId {
-                    cleanupOrphanedSession(staleSessionId, reason: "reconnect aborted — another VPN active")
-                    sessionId = nil
-                    Self.sharedDefaults.removeObject(forKey: Self.sessionIdKey)
-                }
+                releaseSharedSession(reason: "reconnect aborted — another VPN active")
+            } catch VPNError.cancelled {
+                // Cancelled by the user.
+            } catch let failure as VPNError where Self.cannotBeRetried(failure) {
+                // Trying again would fail the same way.
+                self.error = failure
+                stopReconnecting()
+                currentServerId = nil
+                currentGatewayId = nil
             } catch {
-                // Will retry via updateConnectionState when disconnect is detected again
+                // A failure before the tunnel starts changes no status, so the next try is
+                // scheduled from here.
                 LogService.shared.logService("Reconnect attempt \(reconnectAttempts) failed: \(error.localizedDescription)", level: .warning)
+                if !Task.isCancelled && !userInitiatedDisconnect {
+                    attemptReconnect()
+                }
             }
         }
     }

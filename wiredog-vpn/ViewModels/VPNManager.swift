@@ -42,8 +42,11 @@ class VPNManager: ObservableObject {
     // MARK: - Status Presentation
 
     private var statusPresentation: VPNStatusPresentation {
-        VPNStatusPresentation(state: connectionState, isHealthy: isConnectionHealthy, isKillSwitchActive: isKillSwitchActive)
+        VPNStatusPresentation(state: connectionState, isHealthy: isConnectionHealthy, isKillSwitchActive: isKillSwitchActive, isBlocked: isTrafficBlocked)
     }
+
+    /// The kill switch is blocking all traffic and no tunnel is up or coming up.
+    var isTrafficBlocked: Bool { connectionState == .disconnected && isKillSwitchActive }
 
     var statusText: String { statusPresentation.text }
     var statusColor: Color { statusPresentation.color }
@@ -58,7 +61,7 @@ class VPNManager: ObservableObject {
     private let serverCacheTTL: TimeInterval = 5 * 60 // 5 minutes
     private var lastAPIServers: [APIServer] = []
     private static let lastConnectedServerKey = "lastConnectedServerId"
-    private static let userManuallyDisconnectedKey = "userManuallyDisconnected"
+    static let userManuallyDisconnectedKey = "userManuallyDisconnected"
     private static let connectedAtKey = "vpnConnectedAt"
     private var hasRecordedReviewPromptForCurrentConnection = false
     private var connectTask: Task<Void, Never>?
@@ -188,6 +191,28 @@ class VPNManager: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // No tunnel or kill switch block may outlive the sign-in it belongs to.
+        authService.willSignOut = { [weak self] in
+            UserDefaults.standard.set(true, forKey: Self.userManuallyDisconnectedKey)
+            self?.connectTask?.cancel()
+            await VPNService.shared.disconnectForSignOut()
+        }
+        authService.sessionDidExpire = { [weak self] in
+            self?.connectTask?.cancel()
+            Task { await VPNService.shared.disconnectForSignOut() }
+        }
+
+        // Releases still owed by this account can be sent now.
+        authService.$currentUser
+            .map { $0?.id }
+            .removeDuplicates()
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.vpnService.retryPendingDisconnects()
+            }
+            .store(in: &cancellables)
+
         // The server list depends on who is signed in: an organization member on a
         // dedicated-network-only plan gets a different list than the public one. The list is also
         // fetched at launch, before anyone has signed in, so drop the cache whenever auth flips
@@ -247,6 +272,12 @@ class VPNManager: ObservableObject {
             .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
             .sink { settings in
                 SettingsStorage.saveSettings(settings)
+                // The extension reads these when it starts the tunnel without the app.
+                ServerStorage.saveTunnelOptions(.init(
+                    ipv6Enabled: settings.isIPv6Enabled,
+                    blockAds: settings.isBlockAdsEnabled,
+                    blockMalware: settings.isBlockMalwareEnabled
+                ))
             }
             .store(in: &cancellables)
     }
@@ -466,6 +497,38 @@ class VPNManager: ObservableObject {
                 refreshNetworkInfo()
             }
             do {
+                // With the kill switch blocking, the app's own requests can't get out, so none of
+                // the checks below could run. The extension connects instead, and the backend
+                // enforces the subscription there.
+                if vpnService.isProfileBlocking {
+                    if killSwitchEnabled {
+                        // Cached config only: nothing can be fetched while blocked.
+                        switch AppConfigService.shared.updateAction {
+                        case .maintenance:
+                            errorMessage = "WireDog VPN is currently under maintenance. Please try again later."
+                            return
+                        case .forceUpdate(let message):
+                            errorMessage = "A required update is available. Please update the app before connecting. \(message)"
+                            return
+                        case .softUpdate, .none:
+                            break
+                        }
+                        pendingServer = nil
+                        selectedServer = server
+                        errorMessage = nil
+                        UserDefaults.standard.set(false, forKey: Self.userManuallyDisconnectedKey)
+                        try await vpnService.startBlockedTunnel(
+                            serverId: server.connectServerId,
+                            gatewayId: server.gatewayId,
+                            lanAccessEnabled: settings.isLANAccessEnabled,
+                            userRequested: true
+                        )
+                        remember(server)
+                        return
+                    }
+                    await vpnService.removeBlock()
+                }
+
                 // Subscription check. The foreground refresh in MainTabView normally keeps this
                 // current, but if the user pays on the website and switches back fast enough to
                 // beat that refresh, the cached profile can still show inactive here — refetch
@@ -539,8 +602,7 @@ class VPNManager: ObservableObject {
                     blockAdsEnabled: settings.isBlockAdsEnabled,
                     blockMalwareEnabled: settings.isBlockMalwareEnabled
                 )
-                addRecentServer(server)
-                UserDefaults.standard.set(server.id, forKey: Self.lastConnectedServerKey)
+                remember(server)
             } catch VPNError.cancelled {
                 // User-initiated cancel (tap-again-to-cancel) — expected, nothing to surface.
                 LogService.shared.logApp("[VPNManager] Connect cancelled")
@@ -564,7 +626,7 @@ class VPNManager: ObservableObject {
 
     private func disconnectIfEntitlementLost(_ profile: UserProfile) {
         guard !profile.hasEntitlement else { return }
-        guard connectionState != .disconnected || vpnService.isReconnecting else { return }
+        guard connectionState != .disconnected || vpnService.isReconnecting || vpnService.isProfileBlocking else { return }
 
         LogService.shared.logApp("[VPNManager] Subscription no longer active — disconnecting tunnel", level: .warning)
         // Same flag as a manual disconnect so auto-connect doesn't immediately bring it back up.
@@ -583,10 +645,17 @@ class VPNManager: ObservableObject {
     }
 
     func disconnect() {
-        guard connectionState == .connected || connectionState == .connecting else { return }
+        // Still coming up: that is a cancel, which also stops the task doing the connecting.
+        if connectionState == .connecting || connectionState == .reconnecting {
+            cancelConnect()
+            return
+        }
+        guard connectionState == .connected || isTrafficBlocked else { return }
 
         LogService.shared.logApp("[VPNManager] Disconnect requested")
         UserDefaults.standard.set(true, forKey: Self.userManuallyDisconnectedKey)
+        // A server switch or restart still under way must not carry on afterwards.
+        connectTask?.cancel()
 
         Task {
             await vpnService.disconnect()
@@ -604,6 +673,38 @@ class VPNManager: ObservableObject {
 
         connectTask?.cancel()
         vpnService.cancelConnect()
+    }
+
+    /// Lifts the kill switch's block, from any state without a working tunnel. Needs no network.
+    func turnOffBlocking() {
+        guard connectionState != .connected else { return }
+        disconnect()
+    }
+
+    /// Applies changed settings to a live connection, keeping the kill switch up where it is on.
+    func reconnectForSettingsChange() {
+        guard connectionState == .connected, let server = selectedServer else { return }
+
+        let wasProtected = vpnService.isKillSwitchActive
+        // Kill switch and LAN access live in the VPN profile, which only a restart picks up.
+        let profileChanged = wasProtected != killSwitchEnabled
+            || (killSwitchEnabled && vpnService.isLANAccessAllowed != settings.isLANAccessEnabled)
+
+        if !profileChanged && Config.switchInsideTunnel {
+            moveConnection(to: server)
+        } else if profileChanged && wasProtected && killSwitchEnabled {
+            restartHeld(to: server)
+        } else {
+            teardownAndConnect(to: server)
+        }
+    }
+
+    /// Whether the saved VPN profile lets local network traffic bypass the tunnel.
+    var isLANAccessApplied: Bool { vpnService.isLANAccessAllowed }
+
+    private func remember(_ server: Server) {
+        addRecentServer(server)
+        UserDefaults.standard.set(server.id, forKey: Self.lastConnectedServerKey)
     }
 
     func toggleConnection() {
@@ -667,7 +768,16 @@ class VPNManager: ObservableObject {
             return
         }
 
-        guard connectionState == .disconnected else {
+        // A server switch passes through "disconnected"; it is not an invitation to connect.
+        guard !isSwitchingServer else {
+            LogService.shared.logApp("[VPNManager] Auto-connect skipped: switching server")
+            return
+        }
+
+        // Until the VPN profile is read, "disconnected" is only the default.
+        await vpnService.waitUntilLoaded()
+
+        guard connectionState == .disconnected, vpnService.connectionState == .disconnected else {
             LogService.shared.logApp("[VPNManager] Auto-connect skipped: not disconnected")
             return
         }
@@ -849,6 +959,103 @@ class VPNManager: ObservableObject {
     }
 
     private func switchServer(to server: Server) {
+        if connectionState == .connected && Config.switchInsideTunnel {
+            moveConnection(to: server)
+        } else if connectionState != .disconnected && vpnService.isKillSwitchActive && killSwitchEnabled {
+            restartHeld(to: server)
+        } else {
+            teardownAndConnect(to: server)
+        }
+    }
+
+    /// Switches without stopping the tunnel, so nothing leaves outside it.
+    private func moveConnection(to server: Server) {
+        // A tunnel that can't reach its server can't carry the request to move it.
+        guard isConnectionHealthy else {
+            replaceBrokenConnection(with: server)
+            return
+        }
+
+        isSwitchingServer = true
+        let previousConnect = connectTask
+        connectTask = Task { [weak self] in
+            await previousConnect?.value
+            guard let self else { return }
+            defer { self.isSwitchingServer = false }
+            guard !Task.isCancelled else { return }
+
+            do {
+                try await self.vpnService.switchInsideTunnel(
+                    serverId: server.connectServerId,
+                    gatewayId: server.gatewayId,
+                    ipv6Enabled: self.settings.isIPv6Enabled,
+                    blockAdsEnabled: self.settings.isBlockAdsEnabled,
+                    blockMalwareEnabled: self.settings.isBlockMalwareEnabled
+                )
+                self.remember(server)
+                self.publicIP = self.vpnService.currentExitIP
+                self.startTimer()
+                self.resetStats()
+            } catch VPNError.cancelled, VPNError.alreadyConnecting {
+                LogService.shared.logApp("[VPNManager] Server switch not completed")
+            } catch VPNError.deviceLimitReached {
+                // The new session is asked for before the old one is released.
+                self.errorMessage = "You're at your 5-device limit, so the server can't be switched while connected. Disconnect another device, or disconnect here and connect again."
+                self.selectCurrentServer()
+            } catch {
+                // Stay where we are: the current connection is still protecting the user.
+                LogService.shared.logApp("[VPNManager] Server switch failed: \(error.localizedDescription)", level: .error)
+                self.errorMessage = "Unable to switch servers. You're still connected to the previous one."
+                self.selectCurrentServer()
+            }
+        }
+    }
+
+    /// Puts the selection back on the server actually connected, after a switch that didn't happen.
+    private func selectCurrentServer() {
+        if let current = availableServers.first(where: {
+            $0.connectServerId == vpnService.currentServerId && $0.gatewayId == vpnService.currentGatewayId
+        }) {
+            selectedServer = current
+        }
+    }
+
+    private func replaceBrokenConnection(with server: Server) {
+        if vpnService.isKillSwitchActive && killSwitchEnabled {
+            restartHeld(to: server)
+        } else {
+            teardownAndConnect(to: server)
+        }
+    }
+
+    /// Restarts on another server while the kill switch keeps blocking.
+    private func restartHeld(to server: Server) {
+        isSwitchingServer = true
+        let previousConnect = connectTask
+        previousConnect?.cancel()
+        connectTask = Task { [weak self] in
+            await previousConnect?.value
+            guard let self else { return }
+            defer { self.isSwitchingServer = false }
+            guard !Task.isCancelled else { return }
+            do {
+                try await self.vpnService.restartKeepingBlock(
+                    serverId: server.connectServerId,
+                    gatewayId: server.gatewayId,
+                    lanAccessEnabled: self.settings.isLANAccessEnabled
+                )
+                self.remember(server)
+            } catch VPNError.cancelled, VPNError.alreadyConnecting {
+                LogService.shared.logApp("[VPNManager] Restart not completed")
+            } catch is CancellationError {
+                LogService.shared.logApp("[VPNManager] Restart cancelled")
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func teardownAndConnect(to server: Server) {
         isSwitchingServer = true
 
         switch connectionState {
@@ -884,6 +1091,8 @@ class VPNManager: ObservableObject {
     /// Waits for `connectionState` to settle at `.disconnected` (e.g. after a server-switch
     /// disconnect), bounded by a timeout so a stuck tunnel teardown can't hang forever.
     private func waitForDisconnected(timeout: TimeInterval = 8) async -> Bool {
+        // A cancelled connect finishes its /connect request first, which can take a while.
+        let limit = connectionState == .disconnecting ? max(timeout, Config.apiRequestTimeout + 5) : timeout
         await withTaskGroup(of: Bool.self) { group in
             group.addTask { [weak self] in
                 guard let self else { return false }
@@ -893,7 +1102,7 @@ class VPNManager: ObservableObject {
                 return false
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
                 return false
             }
             let result = await group.next() ?? false
@@ -946,7 +1155,7 @@ struct VPNStatusPresentation {
     let iconName: String
     let detail: String?
 
-    init(state: ConnectionState, isHealthy: Bool, isKillSwitchActive: Bool) {
+    init(state: ConnectionState, isHealthy: Bool, isKillSwitchActive: Bool, isBlocked: Bool = false) {
         let gold = Color(red: 0.824, green: 0.710, blue: 0.047)
         let orange = Color(red: 0.894, green: 0.494, blue: 0.133)
 
@@ -961,6 +1170,9 @@ struct VPNStatusPresentation {
                 "The VPN can't reach the server.")
         case .connecting:
             (text, color, iconName, detail) = ("CONNECTING...", gold, "shield.slash", nil)
+        case .disconnected where isBlocked:
+            (text, color, iconName, detail) = ("INTERNET BLOCKED", .vpnYellow, "exclamationmark.shield.fill",
+                "Your kill switch is blocking all traffic. Tap the button to connect, or turn off blocking below.")
         case .disconnected:
             (text, color, iconName, detail) = ("UNPROTECTED", .vpnRed, "shield.slash", nil)
         case .disconnecting:

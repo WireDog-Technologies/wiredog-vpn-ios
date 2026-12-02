@@ -39,6 +39,13 @@ struct wiredog_vpnApp: App {
                     }
                 }
             }
+            // Screens that stand in for the main view need their own way out of a blocked kill switch.
+            .safeAreaInset(edge: .bottom) {
+                if !isShowingMainView {
+                    TurnOffBlockingButton(vpnManager: vpnManager)
+                        .padding(.bottom, 8)
+                }
+            }
             .preferredColorScheme(.dark)
             .background(DuoHingeObserver())
             .task {
@@ -53,6 +60,21 @@ struct wiredog_vpnApp: App {
                 adoptLegacyAcceptance(legal)
             }
         }
+    }
+
+    /// Mirrors the choices body and mainContent make.
+    private var isShowingMainView: Bool {
+        if appConfigService.isChecking { return false }
+        switch appConfigService.updateAction {
+        case .maintenance, .forceUpdate: return false
+        case .softUpdate, .none: break
+        }
+        guard pendingLegal.isEmpty, authService.isAuthenticated else { return false }
+        if authService.currentUser?.mustChangePassword == true { return false }
+        if let user = authService.currentUser, (user.twoFactorRequiredByOrg && !user.totpEnabled) || user.isRevoked {
+            return false
+        }
+        return true
     }
 
     private var pendingLegal: Set<LegalDocument> {

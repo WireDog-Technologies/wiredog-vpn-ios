@@ -7,6 +7,9 @@ protocol VPNConnectionManaging: AnyObject {
     var status: NEVPNStatus { get }
     func startVPNTunnel(options: [String: NSObject]?) throws
     func stopVPNTunnel()
+    /// Hands the running tunnel a new WireGuard config without stopping it. False if it couldn't,
+    /// or didn't say.
+    func updateTunnelConfiguration(_ wgConfig: String, sessionId: String) async -> Bool
 }
 
 /// Thin seam over `NETunnelProviderManager`. Production code wraps the real system type;
@@ -32,7 +35,46 @@ protocol VPNTunnelManagerProviding {
 
 // MARK: - Production adapters
 
-extension NEVPNConnection: VPNConnectionManaging {}
+extension NEVPNConnection: VPNConnectionManaging {
+    func updateTunnelConfiguration(_ wgConfig: String, sessionId: String) async -> Bool {
+        guard let session = self as? NETunnelProviderSession,
+              let payload = try? JSONEncoder().encode(["config": wgConfig, "sessionId": sessionId]),
+              let message = try? JSONEncoder().encode(TunnelMessage(type: .updateConfiguration, data: payload)) else {
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            let reply = SingleReply(continuation)
+            do {
+                try session.sendProviderMessage(message) { data in
+                    let result = data.flatMap { try? JSONDecoder().decode([String: Bool].self, from: $0) }
+                    reply.resume(result?["success"] == true)
+                }
+            } catch {
+                reply.resume(false)
+            }
+            // The extension may never answer (it was killed, say).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { reply.resume(false) }
+        }
+    }
+}
+
+/// Resumes a continuation exactly once, whichever of the reply or the timeout comes first.
+private final class SingleReply: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: Bool) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
 
 extension NETunnelProviderManager: VPNTunnelManaging {
     var vpnConnection: VPNConnectionManaging { self.connection }

@@ -1,7 +1,7 @@
-// iOS only: Apple TV has no kill switch and no notifications to fall back on.
-#if os(iOS)
 import Foundation
+#if os(iOS)
 import UserNotifications
+#endif
 
 /// Why the account behind a running tunnel lost the right to use it. The raw value is written to
 /// shared storage ("vpn_access_ended" ↔ VPNService.accessEndedKey) for the app to act on.
@@ -13,7 +13,7 @@ enum TunnelAccessEndedReason: String {
 }
 
 /// Re-checks the account while the tunnel is up. The app is suspended in the background, so only
-/// this process can notice that access ended. Same timing as the Windows app: every 5 minutes
+/// this process can notice that access ended; asking also renews the login before it expires. Same timing as the Windows app: every 5 minutes
 /// (±1), and at the moment a plan expires. An unreachable backend never ends the tunnel.
 final class TunnelAccessMonitor {
     private static let pollInterval: TimeInterval = 5 * 60
@@ -74,11 +74,13 @@ final class TunnelAccessMonitor {
         return await TunnelAPIClient.accessStatus(token: token)
     }
 
-    /// Records why the tunnel is ending and tells the user. With the kill switch on, iOS keeps
-    /// traffic blocked until the app opens and removes it, so the notification says to open it.
+    /// Records why the tunnel is ending and, on iOS, tells the user. With the kill switch on, iOS
+    /// keeps traffic blocked until the app opens and removes it, so the notification says to open
+    /// it. Apple TV has neither; its app shows the reason when opened.
     static func recordEnded(_ reason: TunnelAccessEndedReason) async {
         TunnelStorage.accessEndedReason = reason.rawValue
 
+        #if os(iOS)
         let content = UNMutableNotificationContent()
         content.title = "VPN disconnected"
         switch reason {
@@ -95,6 +97,6 @@ final class TunnelAccessMonitor {
         } catch {
             TunnelLog.write("access ended: notification not shown: \(error.localizedDescription)", level: "warning")
         }
+        #endif
     }
 }
-#endif
