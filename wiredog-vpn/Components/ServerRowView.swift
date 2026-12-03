@@ -56,6 +56,7 @@ struct ServerRowView: View {
                     }
                 }
             }
+            .accessibilityIdentifier(isSelected ? "server.row.selected" : "server.row")
 
             Button(action: onToggleFavorite) {
                 Image(systemName: server.isFavorite ? "star.fill" : "star")

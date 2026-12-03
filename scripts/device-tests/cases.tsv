@@ -1,0 +1,119 @@
+# id	area	mode	test (Class/method in wiredog-vpnUITests, or steps joined by >)	account	start_count	end_count	leak	options	notes
+# mode: quick (every run), full (--full only), manual (listed in the report). leak: none | steady | guard | expect-leak.
+# options: '-' or a semicolon list: profile=P0..P3, repeat=N, timeout=SECONDS, also=ACCOUNT:COUNT. end_count '-' = not checked.
+# Accounts: tools/wd.py ACCOUNTS. Plan IDs in notes: leak plan (K, C), post-fix plan (S, K*a-d, N, O, M, E), 1.8.2 plan (A, D, F, L, W).
+LK-0	leaks	quick	LeakBaselineTests/testCheckerSeesDirectTraffic	T1	2	-	expect-leak	-	Test 0: the checker must see direct traffic
+CN-1	connect	quick	ConnectTests/testConnectAndDisconnect	T1	2	2	steady	-	P0 connect, exit IP, disconnect
+CN-2	connect	quick	ConnectTests/testSwitchServer	T1	2	2	steady	-	P0 switch while connected
+SW-1	switch	quick	SwitchTests/testSwitchesChangeExitIP	T1	2	2	none	-	S1 three switches, exit IP changes
+SW-2	switch	quick	SwitchTests/testFiveSwitchesKeepCount	T1	2	2	none	-	S4 five switches, count
+SW-3	switch	quick	SwitchTests/testRapidServerTaps	T1	2	2	none	-	S5 rapid taps end connected
+SW-4	switch	quick	SwitchTests/testPowerDuringSlowSwitch	T1	2	2	none	-	S7 power during a slow switch
+KS-1	killswitch	quick	KillSwitchTests/testConnectedHoldsTraffic	T1	2	2	guard	-	P1 steady, nothing outside the tunnel
+KS-2	killswitch	quick	KillSwitchTests/testServerSwitchHoldsBlock	T1	2	2	guard	-	K1, S2 switch holds the block
+KS-3	killswitch	quick	KillSwitchTests/testNetworkLossHoldsBlock	T1	2	2	guard	-	K3, N1 network loss holds the block
+KS-4	killswitch	quick	KillSwitchTests/testDisconnectRestoresInternet	T1	2	2	none	-	D2, E5 disconnect lifts the block for good
+KS-5a	killswitch	quick	KillSwitchTests/testIOSSettingsOffStaysOff	T1	2	2	none	profile=P0	K5a iOS Settings off stays off
+KS-5b	killswitch	full	KillSwitchTests/testIOSSettingsOffStaysOff	T1	2	2	none	profile=P2	K5b with Auto-Connect
+KS-5c	killswitch	full	KillSwitchTests/testIOSSettingsOffStaysOff	T1	2	2	none	profile=P1	K5c with kill switch (records what iOS does)
+KS-6	killswitch	quick	KillSwitchTests/testCancelDuringReconnectRemovesBlock	T1	2	2	none	-	K2 cancel during reconnect
+KS-7	killswitch	quick	KillSwitchTests/testCancelFirstConnectOnSlowNetwork	T1	2	2	none	-	K2b cancel a first connect
+KS-8	killswitch	quick	KillSwitchTests/testReconnectsAfterShortOutage	T1	2	2	none	-	K3a short outage, reconnects
+KS-9	killswitch	full	KillSwitchTests/testGivesUpAfterLongOutage	T1	2	2	none	-	K3b long outage, gives up visibly
+KS-10	killswitch	quick	KillSwitchTests/testExtensionKilledRecoversOnce	T1	2	2	guard	-	K4 extension stopped, one restart
+KS-10R	killswitch	full	KillSwitchTests/testExtensionKilledRecoversOnce	T1	2	2	guard	repeat=3	K4 repeated (timing)
+KS-11	killswitch	quick	KillSwitchTests/testSwitchWhileReconnecting	T1	2	2	guard	-	N3 switch while reconnecting
+KS-12	killswitch	quick	KillSwitchTests/testBlockedTurnOffBlocking	T1	2	2	none	-	K7a Turn off blocking
+KS-13	killswitch	full	KillSwitchTests/testBlockedPowerButtonConnects	T1	2	2	none	-	K7b blocked, power button
+KS-14	killswitch	full	KillSwitchTests/testBlockedKillSwitchOff	T1	2	2	none	-	K7c blocked, Kill Switch off
+KS-15	killswitch	full	KillSwitchTests/testBlockedShownAfterRelaunch	T1	2	2	none	-	K7d blocked after relaunch
+KS-16	killswitch	full	KillSwitchTests/testBlockedStaysAfterBackgrounding	T1	2	2	none	-	N4 backgrounding keeps the block
+KS-17	killswitch	quick	KillSwitchTests/testKillSwitchChangeCancel	T1	2	2	none	-	O16 change, Cancel
+KS-18	killswitch	quick	KillSwitchTests/testKillSwitchChangeReconnectNow	T1	2	2	none	-	O17, S11 change, Reconnect Now
+KS-19	killswitch	quick	KillSwitchTests/testLANChangeCancel	T1	2	2	none	-	O18 LAN change, Cancel
+KS-20	killswitch	quick	KillSwitchTests/testBlockAdsReconnectNowHoldsBlock	T1	2	2	guard	-	S9 Reconnect Now holds the block
+KS-21	killswitch	quick	KillSwitchTests/testKillSwitchLockedWhileConnecting	T1	2	2	none	-	O19 toggle locked while connecting
+DC-1	count	quick	DeviceCountTests/testForceQuitThenDisconnect	T1	2	2	none	profile=P1	D1 force-quit, reopen, disconnect
+DC-2a	count	quick	DeviceCountTests/testIOSStartThenAppDisconnect	T1	2	2	none	profile=P0	C1 iOS starts, app disconnects
+DC-2b	count	full	DeviceCountTests/testIOSStartThenAppDisconnect	T1	2	2	none	profile=P1	C1 with kill switch
+DC-3	count	quick	DeviceCountTests/testLimitReachedIsRefused	T1	5	5	none	-	S6c at the 5-device limit
+DC-4	count	quick	DeviceCountTests/testCancelWhileConnectInFlight	T1	2	2	none	-	C2 cancel in flight
+DC-4R	count	full	DeviceCountTests/testCancelWhileConnectInFlight	T1	2	2	none	repeat=3	C2 repeated (timing)
+DC-5	count	quick	DeviceCountTests/testCancelBySwitchingInFlight	T1	2	2	none	-	C2b cancel by switching
+DC-6a	count	quick	DeviceCountTests/testStableTunnelKilledOffline	T1	2	2	none	profile=P0	C3 stable tunnel stopped offline
+DC-6b	count	full	DeviceCountTests/testStableTunnelKilledOffline	T1	2	2	none	profile=P1	C3 with kill switch
+DC-7	count	quick	DeviceCountTests/testSettingsOffSoonAfterConnect	T1	2	2	none	-	C4 Settings off within 20 s
+DC-8	count	full	DeviceCountTests/testLaunchWhileTunnelConnecting	T1	2	2	none	-	C5 app opened mid-start (timing)
+DC-9	count	quick	DeviceCountTests/testPendingReleaseStaysWithItsAccount	T1	2	2	none	also=T2:2	C6 pending release stays with its account
+DC-10	count	quick	DeviceCountTests/testStopDuringStandaloneStart	T1	2	2	none	-	C7, O14 stop during a standalone start (count read before reopening)
+MX-1-P0	matrix	quick	MatrixTests/testM1ConnectWaitDisconnect	T1	2	2	none	profile=P0	M1 P0 connect, 40 s, disconnect
+MX-1-P1	matrix	quick	MatrixTests/testM1ConnectWaitDisconnect	T1	2	2	none	profile=P1	M1 P1 connect, 40 s, disconnect
+MX-1-P2	matrix	quick	MatrixTests/testM1ConnectWaitDisconnect	T1	2	2	none	profile=P2	M1 P2 connect, 40 s, disconnect
+MX-1-P3	matrix	quick	MatrixTests/testM1ConnectWaitDisconnect	T1	2	2	none	profile=P3	M1 P3 connect, 40 s, disconnect
+MX-2-P0	matrix	full	MatrixTests/testM2NetworkLossRecovers	T1	2	2	none	profile=P0	M2 P0
+MX-2-P1	matrix	full	MatrixTests/testM2NetworkLossRecovers	T1	2	2	none	profile=P1	M2 P1
+MX-2-P2	matrix	full	MatrixTests/testM2NetworkLossRecovers	T1	2	2	none	profile=P2	M2 P2
+MX-2-P3	matrix	full	MatrixTests/testM2NetworkLossRecovers	T1	2	2	none	profile=P3	M2 P3
+MX-4-P0	matrix	full	MatrixTests/testM4SwipeAwayReopenDisconnect	T1	2	2	none	profile=P0	M4 P0
+MX-4-P1	matrix	full	MatrixTests/testM4SwipeAwayReopenDisconnect	T1	2	2	none	profile=P1	M4 P1
+MX-4-P2	matrix	full	MatrixTests/testM4SwipeAwayReopenDisconnect	T1	2	2	none	profile=P2	M4 P2
+MX-4-P3	matrix	full	MatrixTests/testM4SwipeAwayReopenDisconnect	T1	2	2	none	profile=P3	M4 P3
+MX-6-P0	matrix	full	MatrixTests/testM6QuickSwitches	T1	2	2	none	profile=P0	M6 P0
+MX-6-P1	matrix	full	MatrixTests/testM6QuickSwitches	T1	2	2	none	profile=P1	M6 P1
+MX-6-P2	matrix	full	MatrixTests/testM6QuickSwitches	T1	2	2	none	profile=P2	M6 P2
+MX-6-P3	matrix	full	MatrixTests/testM6QuickSwitches	T1	2	2	none	profile=P3	M6 P3
+MX-8-P0	matrix	full	MatrixTests/testM8SettingsStartAppClosed	T1	2	2	none	profile=P0	M8 P0
+MX-8-P1	matrix	full	MatrixTests/testM8SettingsStartAppClosed	T1	2	2	none	profile=P1	M8 P1
+MX-8-P2	matrix	full	MatrixTests/testM8SettingsStartAppClosed	T1	2	2	none	profile=P2	M8 P2
+MX-8-P3	matrix	full	MatrixTests/testM8SettingsStartAppClosed	T1	2	2	none	profile=P3	M8 P3
+MX-7-P2	matrix	full	MatrixTests/testM7RepeatedTapsWithAutoConnect	T1	2	2	none	profile=P2	M7 P2 repeated taps with Auto-Connect
+MX-7-P3	matrix	full	MatrixTests/testM7RepeatedTapsWithAutoConnect	T1	2	2	none	profile=P3	M7 P3 repeated taps with Auto-Connect
+RB-1	reboot	full	RebootTests/testConnectBeforeReboot>reboot>RebootTests/testAfterRebootOnDemandReconnected	T1	2	2	none	profile=P1	R1, N1 on-demand after a reboot, count unchanged
+MX-5-P0	reboot	full	RebootTests/testConnectBeforeReboot>reboot>RebootTests/testAfterRebootOpenAndDisconnect	T1	2	2	none	profile=P0	M5 P0 reboot, open, disconnect
+MX-5-P1	reboot	full	RebootTests/testConnectBeforeReboot>reboot>RebootTests/testAfterRebootOpenAndDisconnect	T1	2	2	none	profile=P1	M5 P1 reboot, open, disconnect
+MX-5-P2	reboot	full	RebootTests/testConnectBeforeReboot>reboot>RebootTests/testAfterRebootOpenAndDisconnect	T1	2	2	none	profile=P2	M5 P2 reboot, open, disconnect
+MX-5-P3	reboot	full	RebootTests/testConnectBeforeReboot>reboot>RebootTests/testAfterRebootOpenAndDisconnect	T1	2	2	none	profile=P3	M5 P3 reboot, open, disconnect
+OF-1	offline	quick	OfflineStateTests/testOfflineAtLaunchKillSwitchOn	T1	2	2	none	-	O1, O2, O4, O5 amber offline, green after
+OF-2	offline	quick	OfflineStateTests/testOfflineAtLaunchKillSwitchOff	T1	2	2	none	-	O8 orange offline without kill switch
+OF-3	offline	quick	OfflineStateTests/testDisconnectWhileOffline	T1	2	2	none	-	O6, O7 disconnect offline
+OF-4	offline	quick	OfflineStateTests/testOfflineWhileOpen	T1	2	2	none	profile=P1	O9, O10 offline with the app open
+OF-5	offline	full	OfflineStateTests/testOfflineWhileOpen	T1	2	2	none	profile=P0	O9, O10 without kill switch
+IP-1	ip	quick	IPDisplayTests/testRealIPWhenDisconnected	T1	2	2	none	-	W1 real IP when disconnected
+IP-2	ip	quick	IPDisplayTests/testExitIPWhenConnectedRealIPAfter	T1	2	2	none	-	W2, W3 exit IP, then real IP
+IP-3	ip	quick	IPDisplayTests/testDetailsShowRealIP	T1	2	2	none	-	W4 details show the real IP
+IP-4	ip	quick	IPDisplayTests/testOfflineShowsUnknown	T1	2	2	none	-	W10 offline shows Unknown
+IP-5	ip	quick	IPDisplayTests/testConnectRightAtLaunch	T1	2	2	none	-	W12 connect right at launch
+PW-1	paywall	quick	IPDisplayTests/testPaywallForNoPlan	T6	0	0	none	-	W11 paywall for no plan, real IP after
+SI-1	signin	quick	SignInTests/testSignInAndSessionRestore	T1	2	-	none	-	standard sign-in, session restore
+SI-2	signin	quick	SignInTests/testSignInAndSessionRestore	T3	2	-	none	-	anonymous sign-in
+SI-3	signin	quick	SignInTests/testSignInAndSessionRestore	T4	2	-	none	-	F1, F2 2FA sign-in, no code on relaunch
+SI-4	signin	quick	SignInTests/testSignInAndSessionRestore	T5	2	-	none	-	anonymous with 2FA
+SI-5	signin	quick	SignInTests/testWrongPassword	T1	2	-	none	-	wrong password
+SI-6	signin	quick	SignInTests/testTwoFactorWrongCodeThenRight	T4	2	-	none	-	F6 wrong 2FA code
+SI-7	signin	full	SignInTests/testTwoFactorRecoveryCode	T4	2	-	none	-	F7 recovery code (spends one)
+SI-8	signin	quick	SignInTests/testSignOutRefusedWhileConnected	T1	2	2	none	-	O1 sign out refused while connected
+LG-1	logs	quick	LogsTests/testDeleteLogsCancelKeepsThem	T1	2	-	none	-	L1, L2 Cancel keeps logs
+LG-2	logs	quick	LogsTests/testDeleteLogsThenNewEntries	T1	2	2	none	-	L3, L4 delete, then new [Ext] lines
+LG-3	logs	quick	LogsTests/testDeleteLogsWhileConnected	T1	2	2	none	-	L5 delete while connected
+FL-1	filter	quick	FilteringTests/testBlockAdsOnAndOff	T1	2	2	none	-	E2 Block Ads on and off
+AL-1	account	full	AccountLostTests/testRevokeWhileAppOpen	T7	2	2	none	-	A6 revoked, app open
+AL-2	account	full	AccountLostTests/testRevokedWithAppClosed	T7	2	2	none	profile=P0	A1 revoked, app closed
+AL-3	account	full	AccountLostTests/testRevokedWithAppClosed	T7	2	2	none	profile=P1	A2 revoked, app closed, kill switch
+AL-4	account	full	AccountLostTests/testRevokedNoAutoConnect	T7	2	2	none	-	A7 no Auto-Connect after revoke
+AL-5	account	full	AccountLostTests/testRestoredAccountConnects	T7	2	2	none	-	A8 restored account connects
+AL-6	account	full	AccountLostTests/testSignOutFromRevokedScreen	T7	2	2	none	-	O3 sign out from the revoked screen
+AL-7	account	full	AccountLostTests/testLongOutageDoesNotEndTunnel	T7	2	2	none	-	A9 15 minutes offline keeps the tunnel
+MN-1	manual	manual	-	-	-	-	none	-	Duo layouts folded, unfolded and landscape (1.8.2 U1-U25, M1-M7)
+MN-2	manual	manual	-	-	-	-	none	-	VoiceOver on Connect, Settings and sign-in (F9)
+MN-3	manual	manual	-	-	-	-	none	-	Face ID and passcode prompts
+MN-4	manual	manual	-	-	-	-	none	-	Real sandbox purchase and restore; checkout handoff to the website
+MN-5	manual	manual	-	-	-	-	none	-	Wi-Fi to cellular handoff while connected (M3, O11)
+MN-6	manual	manual	-	-	-	-	none	-	Leaks across a reboot need a capture on the Mac's own network (R1)
+MN-7	manual	manual	-	-	-	-	none	-	Update from the previous TestFlight build with the kill switch on (U1)
+MN-8	manual	manual	-	-	-	-	none	-	SSO sign-in and Business gates (2FA plan sections 3, 5, 6; O4)
+MN-9	manual	manual	-	-	-	-	none	-	Dedicated IPs and gateway names (S12, gateway-names plan section 4)
+MN-10	manual	manual	-	-	-	-	none	-	Plan expiry while connected (A3, N5) until int database access is set up
+MN-11	manual	manual	-	-	-	-	none	-	Locked 30 minutes while connected (A10, O12)
+MN-12	manual	manual	-	-	-	-	none	-	Apple TV (E7, O7-O10)
+MN-13	manual	manual	-	-	-	-	none	-	Another VPN app takes over (E4)
+MN-14	manual	manual	-	-	-	-	none	-	IPv6 off, connect from iOS Settings, IPv6 test page (E1)

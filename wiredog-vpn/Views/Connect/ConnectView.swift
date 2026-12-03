@@ -91,6 +91,7 @@ struct ConnectView: View {
                                 .font(.custom("Iosevka Term Extended", size: 16))
                                 .fontWeight(.semibold)
                                 .foregroundColor(vpnManager.connectionState == .connected ? statusColor : .vpnRed)
+                                .accessibilityIdentifier("connect.location")
                         }
 
                         Spacer()
@@ -103,6 +104,7 @@ struct ConnectView: View {
                             Text(vpnManager.displayIP)
                                 .font(.custom("Iosevka Term Extended", size: 16))
                                 .foregroundColor(vpnManager.connectionState == .connected ? statusColor : .vpnRed)
+                                .accessibilityIdentifier("connect.ip")
                         }
                     }
                 }
@@ -131,6 +133,7 @@ struct ConnectView: View {
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundColor(statusColor)
                             .tracking(0.5)
+                            .accessibilityIdentifier("connect.status")
 
                         if let detail = vpnManager.statusDetail {
                             Text(detail)
@@ -185,6 +188,7 @@ struct ConnectView: View {
                     Button(action: { showServerSelector = true }) {
                         ServerInfoCard(server: server)
                     }
+                    .accessibilityIdentifier("connect.serverCard")
                     .disabled(onOpenSettings != nil)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 20)

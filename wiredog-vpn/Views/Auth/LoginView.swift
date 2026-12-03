@@ -167,6 +167,7 @@ struct LoginView: View {
                 )
                 .textFieldStyle(VPNTextFieldStyle())
                 .textContentType(.emailAddress)
+                .accessibilityIdentifier("login.email")
                 .keyboardType(.emailAddress)
                 .autocapitalization(.none)
                 // Predictive text redraws the bar above the keyboard on every keystroke.
@@ -289,6 +290,7 @@ struct LoginView: View {
                 )
                 .textFieldStyle(VPNTextFieldStyle())
                 .keyboardType(.numberPad)
+                .accessibilityIdentifier("login.accountNumber")
                 .onChange(of: accountNumber) { newValue in
                     let sanitized = sanitizeAccountNumber(newValue)
                     if sanitized != newValue { accountNumber = sanitized }

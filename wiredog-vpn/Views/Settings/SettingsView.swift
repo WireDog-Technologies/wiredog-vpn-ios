@@ -163,6 +163,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isKillSwitchEnabled)
+                                    .accessibilityIdentifier("settings.killSwitch")
                                     // Not while a connection is being made with the old value.
                                     .disabled(vpnManager.connectionState != .connected && vpnManager.connectionState != .disconnected)
                                     .tint(.vpnGreen)
@@ -203,6 +204,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isAutoConnectEnabled)
+                                    .accessibilityIdentifier("settings.autoConnect")
                                     .tint(.vpnGreen)
                                     .labelsHidden()
                             }
@@ -231,6 +233,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isIPv6Enabled)
+                                    .accessibilityIdentifier("settings.ipv6")
                                     .tint(.vpnGreen)
                                     .labelsHidden()
                                     .onChange(of: vpnManager.settings.isIPv6Enabled) { _ in
@@ -264,6 +267,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isLANAccessEnabled)
+                                    .accessibilityIdentifier("settings.lanAccess")
                                     .tint(.vpnGreen)
                                     .labelsHidden()
                                     .onChange(of: vpnManager.settings.isLANAccessEnabled) { allowed in
@@ -300,6 +304,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isBlockAdsEnabled)
+                                    .accessibilityIdentifier("settings.blockAds")
                                     .tint(.vpnGreen)
                                     .labelsHidden()
                                     .onChange(of: vpnManager.settings.isBlockAdsEnabled) { _ in
@@ -333,6 +338,7 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Toggle("", isOn: $vpnManager.settings.isBlockMalwareEnabled)
+                                    .accessibilityIdentifier("settings.blockMalware")
                                     .tint(.vpnGreen)
                                     .labelsHidden()
                                     .onChange(of: vpnManager.settings.isBlockMalwareEnabled) { _ in

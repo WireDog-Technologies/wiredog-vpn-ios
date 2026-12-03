@@ -89,6 +89,12 @@ struct PowerButton: View {
             generator.impactOccurred()
             vpnManager.toggleConnection()
         }
+        // One button for VoiceOver and UI tests, instead of loose shapes and an icon.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(vpnManager.statusText)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { vpnManager.toggleConnection() }
+        .accessibilityIdentifier("connect.power")
     }
 }
 

@@ -40,6 +40,16 @@
                ReferencedContainer = "container:wiredog-vpn.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "307BA7A22F130955007DB552"
+               BuildableName = "wiredog-vpnUITests.xctest"
+               BlueprintName = "wiredog-vpnUITests"
+               ReferencedContainer = "container:wiredog-vpn.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction
