@@ -56,6 +56,7 @@ Config.template.xcconfig
 # Device tests: int admin key, test account passwords, run output
 scripts/device-tests/config.local.env
 scripts/device-tests/accounts.local.json*
+scripts/device-tests/*.local.md
 scripts/device-tests/results/
 
 # Logs

@@ -13,6 +13,7 @@ Standard library only. Reads ../config.local.env and keeps accounts in ../accoun
     wd.py accounts-setup        create the missing test accounts (sign-up allows 3 per hour)
     wd.py accounts-add ID EMAIL PASSWORD   use an account made by hand
     wd.py accounts-status       each account exists, has a plan if it should, is not revoked
+    wd.py accounts-sheet        write accounts-sheet.local.md: sign-in details and purpose of each
     wd.py account-env ID [PREFIX]  shell exports for the UI test runner
     wd.py recovery-used ID      drop the recovery code a 2FA case just spent
     wd.py ext-pid FILE          tunnel extension PID from `devicectl device info processes`
@@ -144,14 +145,22 @@ def account(accounts, account_id):
     return accounts[account_id]
 
 
+def digits(value):
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
 def find_admin_record(cfg, acct):
-    search = acct.get("email") or acct["accountNumber"].replace("-", "")
+    # Int formats account numbers differently in different replies; compare digits only.
+    number = digits(acct.get("accountNumber"))
+    search = acct.get("email") or number
     q = urllib.parse.urlencode({"search": search, "pageSize": 5})
     payload = ok(*call(cfg, "GET", f"/admin/accounts?{q}", admin=True), f"find {search}")
     for row in payload.get("data", []):
         if acct.get("id") and row["id"] == acct["id"]:
             return row
-        if row["accountNumber"].replace("-", "") == acct["accountNumber"].replace("-", ""):
+        if digits(row["accountNumber"]) == number:
+            return row
+        if acct.get("email") and (row.get("email") or "").lower() == acct["email"].lower():
             return row
     raise Fail(f"Account {search} not found on int")
 
@@ -167,7 +176,8 @@ def login(cfg, acct):
     return payload["token"]
 
 
-def create_account(cfg, spec):
+def register_account(cfg, spec):
+    """Signs up a new account. Returns the record to save at once, before anything else can fail."""
     domain = cfg.get("TEST_EMAIL_DOMAIN", "example.com")
     acct = {"kind": spec["kind"], "plan": spec["plan"]}
     if spec["kind"] == "standard":
@@ -178,22 +188,33 @@ def create_account(cfg, spec):
     else:
         status, payload = call(cfg, "POST", "/auth/register/anonymous", {})
     if status == 429:
-        raise Fail("Sign-up limit reached (3 per hour). Run accounts-setup again in an hour.")
+        raise Fail("Sign-up limit reached (3 per hour from one IP). Change IP or wait an hour, then run again.")
     payload = ok(status, payload, f"create {spec['id']}")
     acct["accountNumber"] = payload["accountNumber"]
-    acct["id"] = find_admin_record(cfg, acct)["id"]
-    if spec["plan"]:
+    return acct
+
+
+def finish_account(cfg, spec, acct, save):
+    """The steps after sign-up, each saved as it completes, so a rerun picks up where one failed."""
+    if not acct.get("id"):
+        acct["id"] = find_admin_record(cfg, acct)["id"]
+        save()
+    if spec["plan"] and not acct.get("planGranted"):
         ok(*call(cfg, "POST", f"/admin/accounts/{acct['id']}/activate",
                  {"paymentMethod": "on_the_house", "billingPeriod": "12mo"}, admin=True),
            f"comp plan for {spec['id']}")
-    if spec.get("totp"):
+        acct["planGranted"] = True
+        save()
+    if spec.get("totp") and not acct.get("totpConfirmed"):
+        # Setup restarts enrollment, so an unconfirmed earlier attempt is simply redone.
         token = login(cfg, acct)
         setup = ok(*call(cfg, "POST", "/2fa/setup", {}, token=token), "2FA setup")
         acct["totpSecret"] = setup["secret"]
         confirm = ok(*call(cfg, "POST", "/2fa/confirm", {"code": totp(setup["secret"])}, token=token),
                      "2FA confirm")
         acct["recoveryCodes"] = (confirm or {}).get("recoveryCodes")
-    return acct
+        acct["totpConfirmed"] = True
+        save()
 
 
 # ---------------------------------------------------------------- totp
@@ -271,13 +292,17 @@ def cmd_servers_healthy(cfg, args):
 
 def cmd_accounts_setup(cfg, args):
     accounts = load_accounts()
+    save = lambda: save_accounts(accounts)
     for spec in ACCOUNTS:
-        if spec["id"] in accounts:
-            print(f"{spec['id']}: exists")
-            continue
-        accounts[spec["id"]] = create_account(cfg, spec)
-        save_accounts(accounts)
-        print(f"{spec['id']}: created {accounts[spec['id']].get('email') or 'anonymous'}")
+        acct = accounts.get(spec["id"])
+        if acct is None:
+            acct = accounts[spec["id"]] = register_account(cfg, spec)
+            save()
+            state = "created"
+        else:
+            state = "exists"
+        finish_account(cfg, spec, acct, save)
+        print(f"{spec['id']}: {state}, ready ({acct.get('email') or 'anonymous'})")
 
 
 def cmd_accounts_add(cfg, args):
@@ -330,6 +355,49 @@ def cmd_account_env(cfg, args):
     }
     for key, value in values.items():
         print(f"export {prefix}{key}={json.dumps(value)}")
+
+
+PURPOSES = {
+    "T1": "Main account: connect, kill switch, leaks, device count, switching, logs, most cases",
+    "T2": "Second account for two-account cases (DC-9: a pending release must not follow sign-in)",
+    "T3": "Anonymous sign-in (SI-2)",
+    "T4": "2FA sign-in, wrong code, recovery code (SI-3, SI-6, SI-7)",
+    "T5": "Anonymous account with 2FA (SI-4)",
+    "T6": "No plan on purpose: paywall (PW-1)",
+    "T7": "Gets revoked and restored by the account-loss cases (AL-1 to AL-7)",
+}
+SHEET_FILE = os.path.join(ROOT, "accounts-sheet.local.md")
+
+
+def cmd_accounts_sheet(cfg, args):
+    """Writes accounts-sheet.local.md (gitignored): every test account, how to sign in, what it is for."""
+    accounts = load_accounts()
+    lines = ["# WireDog int test accounts", "",
+             f"Backend: {api_base(cfg)}. Made by `tools/wd.py accounts-setup`. Int only; never production.",
+             "Keep this file off git and out of chat. Regenerate: `python3 tools/wd.py accounts-sheet`.", "",
+             "| ID | Type | Sign in with | Password | Plan | 2FA | Used for |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
+    for spec in ACCOUNTS:
+        acct = accounts.get(spec["id"])
+        if not acct:
+            lines.append(f"| {spec['id']} | not created yet | | | | | {PURPOSES.get(spec['id'], '')} |")
+            continue
+        login_with = acct.get("email") or f"account number {acct['accountNumber']}"
+        lines.append(f"| {spec['id']} | {spec['kind']} | {login_with} | {acct.get('password') or '(none: number only)'} "
+                     f"| {'paid, 12 months' if spec['plan'] else 'none'} | {'yes' if acct.get('totpSecret') else 'no'} "
+                     f"| {PURPOSES.get(spec['id'], '')} |")
+    totp_accounts = [(k, v) for k, v in accounts.items() if v.get("totpSecret")]
+    if totp_accounts:
+        lines += ["", "## 2FA", "",
+                  "Current code: `python3 tools/wd.py totp SECRET`, or add the secret to an authenticator app.", ""]
+        for account_id, acct in totp_accounts:
+            codes = ", ".join(acct.get("recoveryCodes") or []) or "none left"
+            lines += [f"- **{account_id}** secret `{acct['totpSecret']}`. Unused recovery codes: {codes}"]
+    lines += ["", "Account numbers are also accepted with dashes (XXXX-XXXX-XXXX-XXXX).", ""]
+    with open(SHEET_FILE, "w") as f:
+        f.write("\n".join(lines))
+    os.chmod(SHEET_FILE, 0o600)
+    print(SHEET_FILE)
 
 
 def cmd_recovery_used(cfg, args):
@@ -424,7 +492,7 @@ COMMANDS = {
     "accounts-status": cmd_accounts_status, "account-env": cmd_account_env,
     "count-get": cmd_count_get, "count-set": cmd_count_set, "revoke": cmd_revoke, "restore": cmd_restore,
     "device-pick": cmd_device_pick, "sim-pick": cmd_sim_pick, "totp": cmd_totp,
-    "recovery-used": cmd_recovery_used, "ext-pid": cmd_ext_pid,
+    "recovery-used": cmd_recovery_used, "ext-pid": cmd_ext_pid, "accounts-sheet": cmd_accounts_sheet,
 }
 
 

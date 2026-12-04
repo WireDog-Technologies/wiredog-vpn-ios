@@ -24,7 +24,9 @@ Everything runs on the Mac. The phone stays plugged in by USB and on the home Wi
 
 - Latest iOS; erased; no personal Apple ID; SIM removed.
 - Settings: passcode off, Auto-Lock Never, Low Power Mode off, iCloud Keychain off,
-  battery Charging Optimization to the 80% limit.
+  automatic iOS updates off (an update mid-run moves Settings screens the tests use).
+- Battery: the 80% charge limit on iPhone 15 and later; Optimized Battery Charging on older
+  phones, since the phone stays plugged in.
 - Developer Mode on (Settings > Privacy & Security). Open Settings > Developer once so its
   Network Link Conditioner is there.
 - On the home Wi-Fi, plugged into the Mac, "Trust This Computer" accepted, paired in Xcode
